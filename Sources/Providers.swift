@@ -182,7 +182,8 @@ final class LogitechHIDPP {
     private let lock = NSLock()
     private let swId: UInt8 = 0x0E                                // G HUB 用 0x0D,错开
     // 官方 WakeDeadline=1100 是为鼠标调校的。MX Keys Mini 经 Logi Bolt 实测:ping 确能唤醒,
-    // 但应答在 1.1~2s 才到——用 1100 会形成"每次都唤醒、每次都超时,应答迟到后被 flush 丢弃"的循环。
+    // 但应答约需 1~1.5s(多数在 1.1s 以上)——用 1100 会形成"每次都唤醒、每次都超时,应答迟到后被
+    // flush 丢弃"的循环。2500 是留了余量的取值。
     private let wakeDeadlineMs = 2500                             // 唤醒应答时限
     private let lateGraceMs = 1200                                // 扫描超时后,留给迟到应答的宽限
     private let maxScanIndex: UInt8 = 6                           // Logi Bolt 槽位到 6(实测 MX Keys Mini 在 5)

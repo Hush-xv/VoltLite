@@ -1,6 +1,9 @@
-# 给 Voltide 上游的资料(草稿,未发布)
+# 给 Voltide 上游的资料
 
-> 以下是准备提交给 [sdparklab/Voltide](https://github.com/sdparklab/Voltide) 的两份内容,**尚未发布**。
+> 以下两份内容已于 2026-11-29 以 Hush-xv 的身份提交给 [sdparklab/Voltide](https://github.com/sdparklab/Voltide),此处保留原文存档。
+>
+> - **已提交 · PR #63 评论**(雷柏 VT9 两个 PID + 原始帧):https://github.com/sdparklab/Voltide/pull/63#issuecomment-7253920721
+> - **已提交 · Issue #65**(罗技三个问题):https://github.com/sdparklab/Voltide/issues/65
 > 所有数据都是 2026-11-29 在 macOS 上用 IOKit 直接读 HID 报告得到的(未在 Windows 上验证),帧格式与上游 `LogitechProvider.cs` / `RapooProvider.cs` 的描述一致。
 
 ---
@@ -9,9 +12,9 @@
 
 对应 PR:[#63 feat: 适配迈从 G87 V3、雷柏 24AE 接收器、飞智 Vader 5 Pro(附原始报文)](https://github.com/sdparklab/Voltide/pull/63)
 
-**建议做法**:在该 PR 下评论(它与本数据是同款 0x07 / 19 字节帧),由 PR 作者一并处理;或待其合并后另提小 PR 把两个 PID 加进 `RapooProvider.cs` 的型号表。
+已作为该 PR 的评论发布(它与本数据是同款 0x07 / 19 字节帧)。若 PR 作者未采纳,可待其合并后另提小 PR 把两个 PID 加进 `RapooProvider.cs` 的型号表。
 
-### 评论文本
+### 已发布的评论文本
 
 > 补充两个雷柏 PID 的实测数据,与该 PR 是同款 0x07 / 19 字节帧:
 >
@@ -40,9 +43,9 @@
 
 ## 二、新 Issue:LogitechProvider 在 Logi Bolt 接收器 + 键盘上的三个问题
 
-**建议做法**:新开一个 Issue;第 3 点与 [#25 鼠标型号识别错误](https://github.com/sdparklab/Voltide/issues/25)是同一类问题,可在该 Issue 下补一条链接。
+已作为新 Issue 提交;第 3 点与 [#25 鼠标型号识别错误](https://github.com/sdparklab/Voltide/issues/25)是同一类问题,可在该 Issue 下补一条链接。
 
-### Issue 文本
+### 已发布的 Issue 文本
 
 **标题**:`LogitechProvider:Logi Bolt 接收器(046D:C548)+ MX Keys Mini 实测发现的三个问题`
 
@@ -68,7 +71,7 @@
 > RX 11 05 00 1E 04 05 00 …   (刚超时就到了)
 > ```
 >
-> 实测这把键盘空闲后进入无线休眠,唤醒应答需要 **1.1~2 秒**。按现有流程(已知槽位免 ping → `GetFeature` 350/500ms 两次),设备明明在用却一直显示"设备休眠";而迟到的应答滞留在读取缓冲里被丢弃,下一轮又从头唤醒。
+> 实测这把键盘空闲后进入无线休眠,唤醒应答需要 **约 1~1.5 秒(多数在 1.1 秒以上)**。我按相同流程实现时(已知槽位免 ping → `GetFeature` 350/500ms 两次),设备明明在用却一直被判定为"设备休眠";而迟到的应答滞留在读取缓冲里被丢弃,下一轮又从头唤醒。
 >
 > 建议:对键盘类或 Bolt 设备把 `WakeDeadline` 提高到 2500ms 左右;超时后给迟到的应答留一小段宽限,或者在下一轮读取开头先把它取出来用。
 >
