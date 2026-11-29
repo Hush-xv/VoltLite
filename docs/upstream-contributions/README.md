@@ -4,6 +4,7 @@
 >
 > - **已提交 · PR #63 评论**(雷柏 VT9 两个 PID + 原始帧):https://github.com/sdparklab/Voltide/pull/63#issuecomment-7253920721
 > - **已提交 · Issue #65**(罗技三个问题):https://github.com/sdparklab/Voltide/issues/65
+> - **已提交 · Issue #66**(提议由 Voltide 项目维护 macOS 版):https://github.com/sdparklab/Voltide/issues/66
 > 所有数据都是 2026-11-29 在 macOS 上用 IOKit 直接读 HID 报告得到的(未在 Windows 上验证),帧格式与上游 `LogitechProvider.cs` / `RapooProvider.cs` 的描述一致。
 
 ---
@@ -97,3 +98,30 @@
 > ```
 >
 > `flags = 0x08` 按现有 `bat[5] & 0x01` 的判定为"放电";OpenLogi 对同一字节的解释是 bit7 表示外接电源、清零即放电,结论一致,这一点不需要改。
+
+---
+
+## 三、Issue #66:提议由 Voltide 项目维护 macOS 版
+
+**建议做法**:已作为新 Issue 提交。
+
+**标题**:`[提议] macOS 移植版已可用:是否有兴趣由 Voltide 项目来维护?`
+
+### 已发布的 Issue 文本
+
+> 先说清楚：**完全看你的意愿，不感兴趣也完全没关系**。发这个 Issue 只是告知一下现状，并听听你的想法。
+>
+> Voltide 目前只有 Windows 版。我照着它的卡片设计和协议规格做了一个 macOS 移植版，已经可以日常使用：
+>
+> - 仓库：https://github.com/Hush-xv/VoltLite（Swift + AppKit + IOKit，MIT；README 和 NOTICE 里注明了源自 Voltide）
+> - 已真机验证：雷柏 VT9（2.4G / 有线）、罗技 HID++ 2.0（Logi Bolt + MX Keys Mini）；其余厂商按上游协议移植，未实机验证
+> - 移植过程中发现的几个协议问题已另外提交：#65、PR #63 的评论
+>
+> macOS 版和上游没有共用代码（平台、语言、UI 栈都不同），没法作为 PR 合进来，所以目前是独立仓库。
+>
+> **想请教的是**：你有没有兴趣让 macOS 版成为 Voltide 的一部分、由你来维护？如果愿意，我可以：
+>
+> 1. 把仓库 `Hush-xv/VoltLite` 转到你的名下（或你的组织）；或者
+> 2. 给你协作者权限，共同维护
+>
+> 两种方式都由你定。无论哪种，卡片设计、闪电路径和协议规格都来自你的工作，这些署名会一直保留。
