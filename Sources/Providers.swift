@@ -200,11 +200,13 @@ final class LogitechHIDPP {
         queue(for: key).push(frame)
     }
     func bind(device: IOHIDDevice, key: String) { lock.lock(); devices[key] = device; lock.unlock() }
-    /// 重新枚举时调用:丢弃失效的句柄与帧队列(接收器重插后旧句柄必然写入失败)。
-    /// 槽位/设备名缓存保留——接收器重插后配对槽位通常不变,可省去全量扫描;失效时由 noteMiss 兜底清除。
-    func unbindAll() {
+    /// 某个设备消失(重扫时发现它已不在,或换成了别的设备对象):丢弃其句柄与 miss 计数。
+    /// 槽位 / 设备名 / 帧队列都保留:接收器重插后配对槽位通常不变,可省去全量扫描(失效时由 noteMiss 兜底清除);
+    /// 帧队列若清掉,正在进行的那轮轮询会因等不到回复而被误判为休眠(实测),队列每轮开头都会 flush,陈旧帧不会累积。
+    func unbind(key: String) {
         lock.lock()
-        devices.removeAll(); queues.removeAll(); misses.removeAll()
+        devices[key] = nil
+        misses[key] = nil
         lock.unlock()
     }
     func cachedName(forKey key: String) -> String? {
@@ -514,38 +516,64 @@ final class VendorEngine: NSObject {
     /// 全量枚举 → spec 匹配 → 打开 + 注册 input 回调
     private func refreshMatches(manager: IOHIDManager, mode: CFString) {
         guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return }
-        logitechHIDPP.unbindAll()
-        lock.lock()
-        catalogDevices = devices
-        openedDevices.removeAll()
-        lock.unlock()
+
+        // 1) 本轮应当绑定的设备:key → (spec, 设备)。一台设备只归第一个匹配的 spec
+        var wanted: [String: (spec: VendorSpec, device: IOHIDDevice)] = [:]
         for dev in devices {
             for spec in vendorSpecs {
-                if !matches(spec, device: dev) { continue }
+                guard matches(spec, device: dev) else { continue }
                 let pid = IOHIDDeviceGetProperty(dev, "ProductID" as CFString) as? Int ?? 0
                 let serial = IOHIDDeviceGetProperty(dev, "SerialNumber" as CFString) as? String ?? ""
-                let key = "vendor-\(spec.brand)-\(pid)-\(serial)"
-                let openResult = IOHIDDeviceOpen(dev, 0)
-                guard openResult == kIOReturnSuccess else { continue }
-                if spec.protocolKind == .logitechHIDPP {
-                    // 罗技:纯 IOKit 非独占打开;0x11 长报告入 HID++ 队列,由轮询状态机同步配对
-                    IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), mode)
-                    installLogitechCallback(spec: spec, device: dev, key: key)
-                    logitechHIDPP.bind(device: dev, key: key)
-                    lock.lock()
-                    openedDevices[key] = dev
-                    lock.unlock()
-                    log("VendorEngine 命中: %@", spec.brand)
-                    continue
-                }
-                IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), mode)
-                installInputCallback(spec: spec, device: dev, key: key, pid: pid)
-                lock.lock()
-                openedDevices[key] = dev
-                lock.unlock()
-                log("VendorEngine 命中: %@ %@", spec.brand, spec.model)
-                break   // 一台设备只归一个 spec
+                wanted["vendor-\(spec.brand)-\(pid)-\(serial)"] = (spec, dev)
+                break
             }
+        }
+
+        lock.lock()
+        let previous = openedDevices
+        catalogDevices = devices
+        lock.unlock()
+
+        // 2) 上一次重扫替下来的缓冲区,现在释放:距取消调度已过了整个重扫周期,不会再有回调引用它们
+        retired.removeAll()
+
+        // 3) 已消失(或换成了另一个设备对象)的绑定:解绑。
+        //    重扫绝不对"仍然在线且是同一个设备对象"的绑定做取消调度 / 关闭 / 再注册——实测对同一个
+        //    IOHIDDevice 反复这样做,IOKit 不会替换旧回调,而是每轮多出一条投递路径;旧上下文一直被引用,
+        //    等它被释放后就是 use-after-free。未变化的绑定原样保留。
+        for (key, dev) in previous where wanted[key]?.device !== dev {
+            IOHIDDeviceUnscheduleFromRunLoop(dev, CFRunLoopGetCurrent(), mode)
+            IOHIDDeviceClose(dev, 0)
+            logitechHIDPP.unbind(key: key)
+            lock.lock()
+            openedDevices.removeValue(forKey: key)
+            lock.unlock()
+            // 回调只投递到本线程的 run loop;取消调度后仍可能有一次已出队的回调会执行,
+            // 所以缓冲区与回调上下文不在这里释放,而是推迟到下一次重扫(见 2)
+            if let holder = buffers.removeValue(forKey: key) { retired.append(holder) }
+        }
+
+        // 4) 新出现的绑定:打开、调度、注册回调
+        for (key, entry) in wanted {
+            let (spec, dev) = entry
+            lock.lock()
+            let alreadyBound = openedDevices[key] != nil
+            lock.unlock()
+            guard !alreadyBound, IOHIDDeviceOpen(dev, 0) == kIOReturnSuccess else { continue }
+            IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), mode)
+            if spec.protocolKind == .logitechHIDPP {
+                // 罗技:纯 IOKit 非独占打开;0x11 长报告入 HID++ 队列,由轮询状态机同步配对
+                installLogitechCallback(spec: spec, device: dev, key: key)
+                logitechHIDPP.bind(device: dev, key: key)
+                log("VendorEngine 命中: %@", spec.brand)
+            } else {
+                let pid = IOHIDDeviceGetProperty(dev, "ProductID" as CFString) as? Int ?? 0
+                installInputCallback(spec: spec, device: dev, key: key, pid: pid)
+                log("VendorEngine 命中: %@ %@", spec.brand, spec.model)
+            }
+            lock.lock()
+            openedDevices[key] = dev
+            lock.unlock()
         }
 
         // 官方 DeviceManager 语义:枚举里已不存在的设备,卡片随之消失(重插/拔出);
@@ -674,6 +702,7 @@ final class VendorEngine: NSObject {
     }
 
     private var buffers: [String: InputBufferHolder] = [:]
+    private var retired: [InputBufferHolder] = []   // 上一次重扫替下来的缓冲区,下次重扫时释放
 
     /// input/feature 帧 → 校验 → 解析 → states(主线程;sleeping/unknown 由 lastUpdate 派生)
     private func handleFrame(spec: VendorSpec, key: String, pid: Int, data: [UInt8]) {
@@ -763,6 +792,10 @@ final class VendorEngine: NSObject {
             self.lock.lock()
             let matched = openedDevices.map { ($0.key, $0.value) }
             self.lock.unlock()
+            // 通用查询型设备的休眠判定:记下本轮发出过查询的设备与起始时间,应答窗口结束后,
+            // 没有产生新读数的按官方语义标记休眠(此前只有罗技分支这样做,其它厂商一旦上报过就永不休眠)
+            var queried: [String] = []
+            let pollStarted = Date()
             for (key, dev) in matched {
                 // key 形如 "vendor-<Brand>-<pid>-<serial>",按 brand 找回 spec
                 guard let spec = vendorSpecs.first(where: { key.contains("vendor-\($0.brand)-") }) else { continue }
@@ -777,9 +810,10 @@ final class VendorEngine: NSObject {
                     query[spec.checksumIndex] = sum
                     var out = query
                     _ = IOHIDDeviceSetReport(dev, kIOHIDReportTypeOutput, CFIndex(query[0]), &out, out.count)
-                    // 响应经 input 回调异步返回
+                    queried.append(key)   // 响应经 input 回调异步返回(官方 ≤450ms)
                 case .featureQuery:
                     self.runFeatureQuery(spec: spec, device: dev, key: key, pid: pid)
+                    queried.append(key)
                     case .passive:
                         if spec.protocolKind == .logitechHIDPP {
                             guard let device = logitechHIDPP.device(forKey: key) else { continue }
@@ -807,6 +841,23 @@ final class VendorEngine: NSObject {
                             }
                         }
                     }
+            }
+
+            if !queried.isEmpty {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        for key in queried {
+                            guard var st = self.states[key] else { continue }   // 从未上报过:不标休眠
+                            let answered = (st.lastUpdate ?? .distantPast) >= pollStarted
+                            if st.asleepOverride == !answered { continue }
+                            st.asleepOverride = answered
+                            self.states[key] = st
+                            if !answered { log("通用设备无应答 → 休眠(保留最后读数): %@", key) }
+                        }
+                        self.onUpdate?()
+                    }
+                }
             }
         }
     }

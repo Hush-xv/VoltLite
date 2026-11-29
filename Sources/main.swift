@@ -66,7 +66,8 @@ final class BatteryMonitor: NSObject {
 
     private var managerCallback: IOHIDReportCallback?
     private var loggedKeys: Set<String> = []
-    private var restartRequested = false   // 主线程写、hid 线程读(Bool 读写原子)
+    private var restartRequested = false   // 主线程写、hid 线程读并清零 → 由 restartLock 保护
+    private let restartLock = NSLock()
     // 设备移除(dongle 拔出):官方 DeviceManager 行为——卡片随之消失
     private let removalCallback: IOHIDDeviceCallback = { ctx, _, _, device in
         guard let ctx else { return }
@@ -82,7 +83,16 @@ final class BatteryMonitor: NSObject {
     }
 
     /// 重新扫描:重建 HID 管理器(dongle 重插后使用)
-    func requestRestart() { restartRequested = true }
+    func requestRestart() {
+        restartLock.lock(); restartRequested = true; restartLock.unlock()
+    }
+    /// 取走重扫请求(读并清零),与 requestRestart 互斥
+    private func takeRestartRequest() -> Bool {
+        restartLock.lock(); defer { restartLock.unlock() }
+        let requested = restartRequested
+        restartRequested = false
+        return requested
+    }
 
     func start() {
         // 独立线程跑 IOKit 监听:主 runloop 不派发 HID report(实测)
@@ -128,8 +138,7 @@ final class BatteryMonitor: NSObject {
             IOHIDManagerRegisterDeviceRemovalCallback(mgr, removalCallback, ctx)
             log("回调已注册,监听线程运行中")
             while true {
-                if restartRequested {
-                    restartRequested = false
+                if takeRestartRequest() {
                     IOHIDManagerClose(mgr, 0)
                     mgr = buildManager()
                     IOHIDManagerRegisterInputReportCallback(mgr, cb, ctx)
@@ -733,6 +742,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.model.onIntervalChanged = { [weak self] _ in self?.scheduleRefreshTimer() }
         scheduleRefreshTimer()
         panelController.startCarouselIfNeeded()
+        // 界面 tick:每秒只重算休眠状态并刷新卡片/菜单,不发任何查询。
+        // 被动设备停报后恰好没有新帧可触发刷新,30 秒休眠阈值若只靠轮询定时器来算,变暗会晚将近一个刷新周期
+        if demoScenario == nil {
+            uiTickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                self?.refresh()
+            }
+        }
         // 设备(重新)接入后立即连查几次(后续由间隔 timer 驱动):接收器刚插回时与键盘重新关联需数秒,
         // 只等 15s 定时器的话,卡片要 20s 以上才回来(实测)
         VendorEngine.shared.onDevicesChanged = {
@@ -754,6 +770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var refreshTimer: Timer?
+    private var uiTickTimer: Timer?
     private func scheduleRefreshTimer() {
         refreshTimer?.invalidate()
         guard demoScenario == nil else { return }   // 演示模式无设备可查,定时刷新会清掉模拟卡片
