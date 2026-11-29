@@ -57,7 +57,10 @@ cp -R build/VoltLite.app ~/Applications/
 
 需要 Xcode Command Line Tools(Swift)。把 `VoltLite.app` 放进 `~/Applications` 后直接运行即可;要开机启动,在右键菜单里勾选"开机自启"(登记的是当前路径,移动 App 后需重新勾选一次)。
 
+本地构建使用临时签名。更新 App 后如果雷柏鼠标仍可用、但 VT9 卡片消失，请在“系统设置 → 隐私与安全 → 输入监控”中移除旧的 VoltLite 条目，重新添加当前 `~/Applications/VoltLite.app`，再退出并重开 App。授权可能随签名变化而失效；直接从终端运行时，终端本身也可能需要输入监控权限。
+
 排查问题时用诊断构建:`./build.sh --debug`,运行时把 stderr 重定向到文件即可看到每轮轮询的记录。
+诊断构建还可运行 `build/VoltLite.app/Contents/MacOS/VoltLite --self-test` 检查固定协议帧；真机检查步骤见 [回归清单](docs/hardware-regression.md)。
 
 演示模式不读取真实设备,只显示模拟卡片:
 

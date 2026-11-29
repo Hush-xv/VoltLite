@@ -11,6 +11,14 @@ import AppKit
 import IOKit
 import IOKit.hid
 
+/// 有序列号时保持原有状态键;无序列号时用本次连接的设备对象区分同型号设备。
+func hidStateKey(_ device: IOHIDDevice, prefix: String) -> String {
+    let pid = IOHIDDeviceGetProperty(device, "ProductID" as CFString) as? Int ?? 0
+    let serial = IOHIDDeviceGetProperty(device, "SerialNumber" as CFString) as? String ?? ""
+    if !serial.isEmpty { return "\(prefix)\(pid)-\(serial)" }
+    return "\(prefix)\(pid)-object\(Unmanaged.passUnretained(device).toOpaque())"
+}
+
 /// 诊断日志:仅 `build.sh --debug` 构建输出;正式构建为空操作
 #if DEBUG
 func log(_ format: String, _ args: CVarArg...) { NSLog("[VoltLite] %@", String(format: format, arguments: args)) }
@@ -117,7 +125,6 @@ let vendorSpecs: [VendorSpec] = [
 func buildFeatureQuery(sequence: UInt8) -> [UInt8] {
     var q = [UInt8](repeating: 0, count: 520)
     q[0] = 9
-    q[1] = (12 + sequence) & 255
     q[2] = 9
     q[3] = 1
     q[4] = 1
@@ -173,6 +180,23 @@ final class LogitechHIDPP {
         }
         func flush() { lock.lock(); frames.removeAll(); lock.unlock() }
     }
+
+    #if DEBUG
+    func runProtocolSelfCheck() {
+        let q = FrameQueue()
+        let ping = newRequest(dev: 5, featureIndex: 0, function: 1)
+        precondition(ping.count == 20 && ping[0] == 0x11 && ping[1] == 5 && ping[3] == 0x1E)
+        q.push([0x11, 5, 0, 0x1D, 0, 0, 0])
+        precondition(q.popMatching(dev: 5, feat: 0, funcByte: 0x1E) == nil)
+        q.push([0x11, 5, 0, 0x1E, 0, 0, 0])
+        precondition(q.popMatching(dev: 5, feat: 0, funcByte: 0x1E) != nil)
+        q.push([0x10, 2, 0x8F, 0, 0])
+        precondition(q.popReceiverError(dev: 2))
+        q.push([0x11, 6, 0, 0x1E, 0, 0, 0])
+        precondition(q.popPingReply() == 6)
+        log("Logitech HID++ 队列自检通过")
+    }
+    #endif
 
     private var queues: [String: FrameQueue] = [:]
     private var devices: [String: IOHIDDevice] = [:]
@@ -522,9 +546,7 @@ final class VendorEngine: NSObject {
         for dev in devices {
             for spec in vendorSpecs {
                 guard matches(spec, device: dev) else { continue }
-                let pid = IOHIDDeviceGetProperty(dev, "ProductID" as CFString) as? Int ?? 0
-                let serial = IOHIDDeviceGetProperty(dev, "SerialNumber" as CFString) as? String ?? ""
-                wanted["vendor-\(spec.brand)-\(pid)-\(serial)"] = (spec, dev)
+                wanted[hidStateKey(dev, prefix: "vendor-\(spec.brand)-")] = (spec, dev)
                 break
             }
         }
@@ -541,7 +563,9 @@ final class VendorEngine: NSObject {
         //    重扫绝不对"仍然在线且是同一个设备对象"的绑定做取消调度 / 关闭 / 再注册——实测对同一个
         //    IOHIDDevice 反复这样做,IOKit 不会替换旧回调,而是每轮多出一条投递路径;旧上下文一直被引用,
         //    等它被释放后就是 use-after-free。未变化的绑定原样保留。
+        var bindingsChanged = false
         for (key, dev) in previous where wanted[key]?.device !== dev {
+            bindingsChanged = true
             IOHIDDeviceUnscheduleFromRunLoop(dev, CFRunLoopGetCurrent(), mode)
             IOHIDDeviceClose(dev, 0)
             logitechHIDPP.unbind(key: key)
@@ -560,6 +584,7 @@ final class VendorEngine: NSObject {
             let alreadyBound = openedDevices[key] != nil
             lock.unlock()
             guard !alreadyBound, IOHIDDeviceOpen(dev, 0) == kIOReturnSuccess else { continue }
+            bindingsChanged = true
             IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), mode)
             if spec.protocolKind == .logitechHIDPP {
                 // 罗技:纯 IOKit 非独占打开;0x11 长报告入 HID++ 队列,由轮询状态机同步配对
@@ -580,7 +605,7 @@ final class VendorEngine: NSObject {
         // 新绑定的罗技设备先出占位卡片(-- / 未连接),读到电量后填充
         lock.lock()
         let live = Set(openedDevices.keys)
-        let changed = live != boundKeys
+        let changed = live != boundKeys || bindingsChanged
         boundKeys = live
         lock.unlock()
         let logiKeys = live.filter { $0.hasPrefix("vendor-Logitech-") }
@@ -596,7 +621,10 @@ final class VendorEngine: NSObject {
                 self.states = kept
                 self.onUpdate?()
             }
-            if changed { self.onDevicesChanged?() }
+            if changed {
+                log("VendorEngine 绑定变化,触发设备查询")
+                self.onDevicesChanged?()
+            }
         }
     }
 
@@ -604,7 +632,7 @@ final class VendorEngine: NSObject {
     private func installLogitechCallback(spec: VendorSpec, device: IOHIDDevice, key: String) {
         let holder = InputBufferHolder(frameLen: spec.frameLen)
         buffers[key] = holder
-        let payload = Unmanaged.passRetained(InputContext(engine: self, spec: spec, key: key, pid: 0)).toOpaque()
+        let payload = Unmanaged.passRetained(InputContext(engine: self, spec: spec, device: device, key: key, pid: 0)).toOpaque()
         holder.context = payload
         let cb: IOHIDReportCallback = { ctx, result, _, _, _, report, length in
             guard let ctx, result == kIOReturnSuccess, length >= 7 else { return }
@@ -659,14 +687,14 @@ final class VendorEngine: NSObject {
     private func installInputCallback(spec: VendorSpec, device: IOHIDDevice, key: String, pid: Int) {
         let holder = InputBufferHolder(frameLen: spec.frameLen)
         buffers[key] = holder
-        let payload = Unmanaged.passRetained(InputContext(engine: self, spec: spec, key: key, pid: pid)).toOpaque()
+        let payload = Unmanaged.passRetained(InputContext(engine: self, spec: spec, device: device, key: key, pid: pid)).toOpaque()
         holder.context = payload
 
         let cb: IOHIDReportCallback = { ctx, result, _, _, _, report, length in
             guard let ctx, result == kIOReturnSuccess, length > 0 else { return }
             let payload = Unmanaged<InputContext>.fromOpaque(ctx).takeUnretainedValue()
             let bytes = Array(UnsafeBufferPointer(start: report, count: min(length, payload.spec.frameLen)))
-            payload.engine.handleFrame(spec: payload.spec, key: payload.key, pid: payload.pid, data: bytes)
+            payload.engine.handleFrame(spec: payload.spec, device: payload.device, key: payload.key, pid: payload.pid, data: bytes)
         }
         holder.callback = cb
         IOHIDDeviceRegisterInputReportCallback(device, holder.buffer, spec.frameLen, cb, payload)
@@ -675,11 +703,13 @@ final class VendorEngine: NSObject {
     private final class InputContext {
         let engine: VendorEngine
         let spec: VendorSpec
+        let device: IOHIDDevice
         let key: String
         let pid: Int
-        init(engine: VendorEngine, spec: VendorSpec, key: String, pid: Int) {
+        init(engine: VendorEngine, spec: VendorSpec, device: IOHIDDevice, key: String, pid: Int) {
             self.engine = engine
             self.spec = spec
+            self.device = device
             self.key = key
             self.pid = pid
         }
@@ -705,7 +735,12 @@ final class VendorEngine: NSObject {
     private var retired: [InputBufferHolder] = []   // 上一次重扫替下来的缓冲区,下次重扫时释放
 
     /// input/feature 帧 → 校验 → 解析 → states(主线程;sleeping/unknown 由 lastUpdate 派生)
-    private func handleFrame(spec: VendorSpec, key: String, pid: Int, data: [UInt8]) {
+    private func isCurrentBinding(_ device: IOHIDDevice, key: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return openedDevices[key] === device
+    }
+
+    private func handleFrame(spec: VendorSpec, device: IOHIDDevice, key: String, pid: Int, data: [UInt8]) {
         guard data.count >= max(spec.percentIndex + 1, 9) else { return }
         if spec.echoFilter, isEcho(spec, frame: data) { return }
         guard let pct = parsePercent(spec, frame: data) else { return }
@@ -714,11 +749,13 @@ final class VendorEngine: NSObject {
         lock.unlock()
         let charging = parseCharging(spec, frame: data, catalog: catalog)
         let model = spec.modelByPID[pid] ?? spec.model
+        let receivedAt = Date()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            guard self.isCurrentBinding(device, key: key) else { return }
             self.states[key] = DeviceState(
                 key: key, brand: spec.brand.uppercased(), name: model, percent: pct,
-                charging: charging, lastUpdate: Date(),
+                charging: charging, lastUpdate: receivedAt,
                 detail: spec.detail == "2.4G" ? "\(spec.brand.uppercased()) HID" : spec.detail,
                 asleepOverride: false)
             self.onUpdate?()
@@ -745,6 +782,63 @@ final class VendorEngine: NSObject {
         for i in 0..<spec.checksumIndex { sum = sum &+ frame[i] }
         return sum == frame[spec.checksumIndex]
     }
+
+    #if DEBUG
+    func runProtocolSelfCheck() {
+        log("协议固定帧自检开始")
+        var rapoo = [UInt8](repeating: 0, count: 19)
+        rapoo[0] = 0x07
+        rapoo[7] = 2
+        rapoo[8] = 100
+        precondition(parseRapooBatteryFrame(rapoo)?.percent == 100)
+        precondition(parseRapooBatteryFrame(rapoo)?.charging == true)
+        rapoo[8] = 101
+        precondition(parseRapooBatteryFrame(rapoo) == nil)
+        rapoo[8] = 0
+        rapoo[0] = 0x06
+        precondition(parseRapooBatteryFrame(rapoo) == nil)
+        precondition(parseRapooBatteryFrame(Array(rapoo.prefix(18))) == nil)
+        log("Rapoo 固定帧自检通过")
+        logitechHIDPP.runProtocolSelfCheck()
+        let mchose = vendorSpecs[0]
+        var frame = [UInt8](repeating: 0, count: 20)
+        frame[0] = 0x13
+        frame[4] = 1
+        frame[5] = 100
+        frame[6] = 0x10
+        frame[19] = frame[..<19].reduce(0, &+)
+        precondition(parsePercent(mchose, frame: frame) == 100)
+        precondition(!isEcho(mchose, frame: frame))
+        precondition(parseCharging(mchose, frame: frame, catalog: []) == true)
+        log("MCHOSE 正常帧通过")
+        frame[5] = 101
+        frame[19] = frame[..<19].reduce(0, &+)
+        precondition(parsePercent(mchose, frame: frame) == nil)
+        frame[5] = 0
+        frame[19] = frame[..<19].reduce(0, &+)
+        precondition(parsePercent(mchose, frame: frame) == 0)
+        frame[19] = frame[19] &+ 1
+        precondition(parsePercent(mchose, frame: frame) == nil)
+        precondition(parsePercent(mchose, frame: Array(frame.prefix(5))) == nil)
+        log("MCHOSE 边界与校验通过")
+        frame[4] = 0
+        frame[19] = frame[..<19].reduce(0, &+)
+        precondition(isEcho(mchose, frame: frame))
+        log("MCHOSE 回显过滤通过")
+
+        let eweadn = vendorSpecs[1]
+        for (sequence, checksum): (UInt8, UInt8) in [(0, 12), (243, 255), (244, 0), (255, 11)] {
+            let query = buildFeatureQuery(sequence: sequence)
+            precondition(query.count == 520 && query[0] == 9 && query[1] == checksum && query[5] == sequence)
+        }
+        var feature = buildFeatureQuery(sequence: 255)
+        feature[8] = 100
+        precondition(parsePercent(eweadn, frame: Array(feature.prefix(9))) == 100)
+        feature[8] = 101
+        precondition(parsePercent(eweadn, frame: Array(feature.prefix(9))) == nil)
+        log("协议固定帧自检通过")
+    }
+    #endif
 
     private func parseCharging(_ spec: VendorSpec, frame: [UInt8], catalog: Set<IOHIDDevice>) -> Bool {
         switch spec.charging {
@@ -794,12 +888,11 @@ final class VendorEngine: NSObject {
             self.lock.unlock()
             // 通用查询型设备的休眠判定:记下本轮发出过查询的设备与起始时间,应答窗口结束后,
             // 没有产生新读数的按官方语义标记休眠(此前只有罗技分支这样做,其它厂商一旦上报过就永不休眠)
-            var queried: [String] = []
+            var queried: [(key: String, device: IOHIDDevice)] = []
             let pollStarted = Date()
             for (key, dev) in matched {
-                // key 形如 "vendor-<Brand>-<pid>-<serial>",按 brand 找回 spec
+                // key 形如 "vendor-<Brand>-<pid>-<identity>",按 brand 找回 spec
                 guard let spec = vendorSpecs.first(where: { key.contains("vendor-\($0.brand)-") }) else { continue }
-                let serial = IOHIDDeviceGetProperty(dev, "SerialNumber" as CFString) as? String ?? ""
                 let pid = IOHIDDeviceGetProperty(dev, "ProductID" as CFString) as? Int ?? 0
                 switch spec.transport {
                 case .outputQuery:
@@ -810,22 +903,24 @@ final class VendorEngine: NSObject {
                     query[spec.checksumIndex] = sum
                     var out = query
                     _ = IOHIDDeviceSetReport(dev, kIOHIDReportTypeOutput, CFIndex(query[0]), &out, out.count)
-                    queried.append(key)   // 响应经 input 回调异步返回(官方 ≤450ms)
+                    queried.append((key, dev))   // 响应经 input 回调异步返回(官方 ≤450ms)
                 case .featureQuery:
                     self.runFeatureQuery(spec: spec, device: dev, key: key, pid: pid)
-                    queried.append(key)
+                    queried.append((key, dev))
                     case .passive:
                         if spec.protocolKind == .logitechHIDPP {
                             guard let device = logitechHIDPP.device(forKey: key) else { continue }
                             let r = logitechHIDPP.poll(device: device, key: key)
                             let model = r?.deviceName ?? (spec.modelByPID[pid] ?? spec.model)
+                            let receivedAt = Date()
                             DispatchQueue.main.async { [weak self] in
                                 guard let self else { return }
+                                guard self.isCurrentBinding(dev, key: key) else { return }
                                 if let r {
                                     let wasLive = self.states[key]?.asleepOverride == false
                                     self.states[key] = DeviceState(
                                         key: key, brand: "LOGITECH", name: model, percent: r.percent,
-                                        charging: r.charging, lastUpdate: Date(),
+                                        charging: r.charging, lastUpdate: receivedAt,
                                         detail: "HID++ 2.0", asleepOverride: false)
                                     if !wasLive {   // 仅在"上线"时记日志,避免每轮刷屏
                                         log("Logitech 上线: %@ %d%% %@", model, r.percent, r.charging ? "充电中" : "放电")
@@ -847,12 +942,16 @@ final class VendorEngine: NSObject {
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
                     DispatchQueue.main.async {
                         guard let self else { return }
-                        for key in queried {
+                        for (key, device) in queried {
+                            guard self.isCurrentBinding(device, key: key) else { continue }
                             guard var st = self.states[key] else { continue }   // 从未上报过:不标休眠
                             let answered = (st.lastUpdate ?? .distantPast) >= pollStarted
                             if st.asleepOverride == !answered { continue }
-                            st.asleepOverride = answered
+                            st.asleepOverride = !answered
                             self.states[key] = st
+                            #if DEBUG
+                            precondition(st.sleeping == !answered)
+                            #endif
                             if !answered { log("通用设备无应答 → 休眠(保留最后读数): %@", key) }
                         }
                         self.onUpdate?()
@@ -876,6 +975,6 @@ final class VendorEngine: NSObject {
         // 官方校验:reply[0]==9 reply[2]==9 reply[3]==1 reply[4]==1 reply[5]==seq reply[6]==1 reply[7]==0 reply[8]<=100
         guard reply[0] == 9, reply[2] == 9, reply[3] == 1, reply[4] == 1,
               reply[5] == seq, reply[6] == 1, reply[7] == 0, reply[8] <= 100 else { return }
-        handleFrame(spec: spec, key: key, pid: pid, data: Array(reply[0..<9]))
+        handleFrame(spec: spec, device: device, key: key, pid: pid, data: Array(reply[0..<9]))
     }
 }
