@@ -4,10 +4,6 @@ Voltide 的 macOS 移植版:菜单栏显示 2.4G 无线外设电量的轻量工�
 
 > 状态:**早期版本(0.1.0),自用为主**。目前只有雷柏 VT9 和罗技 HID++ 两条链路在真机上验证过,其余厂商是按上游协议移植、未经实机确认。开发与测试环境为 macOS 27 / Apple Silicon。
 
-![VoltLite 面板:雷柏 VT9(满电)与罗技 MX Keys Mini(90%)](docs/panel.png)
-
-_真实设备截图:左为雷柏 VT9(2.4G 接收器),右为罗技 MX Keys Mini for Business(Logi Bolt 接收器)。_
-
 ## 界面演示
 
 以下截图为**模拟数据**,由演示模式(见下文)生成;型号取自上游支持的设备列表,不代表已在 VoltLite 中验证。
@@ -94,7 +90,7 @@ Sources/main.swift       应用入口:菜单栏、面板、卡片渲染、雷柏
 Sources/Providers.swift  多厂商引擎(规格表)与罗技 HID++ 2.0 会话
 Resources/fonts/         Montserrat(上游使用的拉丁字体)
 build.sh                 构建脚本
-docs/                    截图(面板实景与演示图)
+docs/                    演示截图(模拟数据)
 tools/                   开发期用的探测与诊断脚本
 docs/upstream-contributions/  已提交给 Voltide 上游的资料存档
 ```
