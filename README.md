@@ -8,6 +8,24 @@ Voltide 的 macOS 移植版:菜单栏显示 2.4G 无线外设电量的轻量工�
 
 _真实设备截图:左为雷柏 VT9(2.4G 接收器),右为罗技 MX Keys Mini for Business(Logi Bolt 接收器)。_
 
+## 界面演示
+
+以下截图为**模拟数据**,由演示模式(见下文)生成;型号取自上游支持的设备列表,不代表已在 VoltLite 中验证。
+
+三档状态:89% 放电(绿)/ 47% 中等电量(黄)/ 95% 设备休眠(保留最后读数并变暗)。
+
+![三台设备:89% 放电、47% 中等电量、95% 休眠](docs/demo-3-devices.png)
+
+充电中 / 12% 低电量(红)/ 未连接(从未上报,显示 `--`)。
+
+![充电中、低电量、未连接三种状态](docs/demo-states.png)
+
+超过 3 台时同屏 3 张,卡片下方的分页点表示总页数与当前位置,可点击跳转;每 9 秒自动轮播一页。
+
+![四台设备,第 1 页](docs/demo-4-devices.png)
+
+![四台设备,第 2 页](docs/demo-4-devices-page2.png)
+
 ## 与 Voltide 的关系
 
 本项目移植自 [sdparklab/Voltide](https://github.com/sdparklab/Voltide)(Windows,MIT © 2026 Joko)。卡片的几何、配色、闪电路径和各厂商协议规格均取自上游源码;UI、设备访问层为 macOS 原生实现(AppKit + SwiftUI + IOKit),与上游代码库没有共用代码。本项目与上游作者无关,未获其背书。
@@ -45,6 +63,16 @@ cp -R build/VoltLite.app ~/Applications/
 
 排查问题时用诊断构建:`./build.sh --debug`,运行时把 stderr 重定向到文件即可看到每轮轮询的记录。
 
+演示模式不读取真实设备,只显示模拟卡片:
+
+```bash
+open build/VoltLite.app --args --demo          # 三台设备
+open build/VoltLite.app --args --demo=4        # 四台设备:同屏 3 张 + 分页点
+open build/VoltLite.app --args --demo=states   # 充电中 / 低电量 / 未连接
+```
+
+演示模式下面板不会因点击外部而关闭(左键托盘图标可开关),可以和正在运行的正式实例并存。上面的演示截图就是用这三种模式生成的。
+
 ## 行为说明
 
 - **被动型设备**(雷柏):设备自己上报,面板实时更新。
@@ -56,7 +84,7 @@ cp -R build/VoltLite.app ~/Applications/
 - 状态行的中文字体使用系统 PingFang(上游用的汉仪旗黑为商业字体,未嵌入)
 - 面板固定同屏 3 张卡片;设备很多时靠滚动和分页点浏览
 - 型号名过长时截断显示(如 `MX Keys Mini for Busine…`),以保证不压到闪电
-- 只在 macOS 27 / Apple Silicon 上测试过;`Info.plist` 里标的最低版本 13.0 是按所用 API 推算的
+- 构建产物要求 macOS 27 及以上(编译器默认的部署目标),且只在 macOS 27 / Apple Silicon 上测试过;要在旧系统上使用,需自行在对应系统上重新编译,未经验证
 - 多数厂商未经实机验证(见上表)
 
 ## 目录
@@ -66,6 +94,7 @@ Sources/main.swift       应用入口:菜单栏、面板、卡片渲染、雷柏
 Sources/Providers.swift  多厂商引擎(规格表)与罗技 HID++ 2.0 会话
 Resources/fonts/         Montserrat(上游使用的拉丁字体)
 build.sh                 构建脚本
+docs/                    截图(面板实景与演示图)
 tools/                   开发期用的探测与诊断脚本
 docs/upstream-contributions/  已提交给 Voltide 上游的资料存档
 ```

@@ -16,9 +16,6 @@
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
-    <!-- SMAppService(开机自启)需要 macOS 13;实际只在 macOS 27 / Apple Silicon 上测试过 -->
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
     <!-- 仅菜单栏,不占 Dock -->
     <key>LSUIElement</key>
     <true/>

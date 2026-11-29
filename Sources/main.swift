@@ -17,6 +17,15 @@ import SwiftUI
 
 let SLEEP_TIMEOUT: TimeInterval = 30   // 无帧超过此值视为休眠(变暗)
 
+/// 演示模式:`--demo`(三台)/ `--demo=4`(四台,分页)/ `--demo=states`(各种状态);nil = 正常模式
+let demoScenario: String? = {
+    for arg in CommandLine.arguments {
+        if arg == "--demo" { return "3" }
+        if arg.hasPrefix("--demo=") { return String(arg.dropFirst("--demo=".count)) }
+    }
+    return nil
+}()
+
 func friendlyName(pid: Int) -> String {
     switch pid {
     case 0x1414: return "VT9"
@@ -141,7 +150,6 @@ struct CardItem: Identifiable {
     let id: String
     let brand: String          // 卡片品牌行(LOGITECH / RAPOO …)
     let name: String
-    let nameFontSize: CGFloat   // 型号行字号:超宽时按官方 DrawModel 等比缩小(下限 9px)
     let percent: Int?
     let charging: Bool
     let sleeping: Bool
@@ -376,8 +384,8 @@ struct DeviceCard: View {
             Text(item.brand).font(.custom("Montserrat-Medium", size: 13)).tracking(1)
                 .foregroundColor(Color(red: 0xe5/255, green: 0xcb/255, blue: 0xb3/255))
                 .offset(x: 23.86, y: 21.6)
-            Text(item.name).font(.custom("Montserrat-Medium", size: item.nameFontSize))
-                .lineLimit(1)
+            Text(item.name).font(.custom("Montserrat-Medium", size: 13))
+                .lineLimit(1).minimumScaleFactor(0.69)   // 官方 DrawModel:过宽则等比缩小,下限 9px
                 .frame(width: 118, alignment: .leading)   // 官方 ModelMaxWidth:再宽就会压到闪电
                 .foregroundColor(Color(red: 0xb2/255, green: 0x9e/255, blue: 0x8c/255))
                 .offset(x: 23.86, y: 34.1)
@@ -415,15 +423,11 @@ struct PanelView: View {
                     }
                     .padding(.horizontal, PANEL_PAD)
                     .padding(.top, 12)
-                    .background(GeometryReader { g in
-                        // 滚动偏移 → 当前页(以首张可见卡片的下标计)
-                        Color.clear.preference(key: CardsOffsetKey.self,
-                                               value: g.frame(in: .named("cards")).minX)
-                    })
                 }
-                .coordinateSpace(name: "cards")
-                .onPreferenceChange(CardsOffsetKey.self) { x in
-                    let page = Int(((-x) / (PANEL_CARD_W + PANEL_GAP)).rounded())
+                // 当前页 = 滚动偏移 / 槽位间距(首张可见卡片的下标)。
+                // 直接读 ScrollGeometry:早先用 GeometryReader + Preference 读偏移,在滚动动画期间不一定上报,分页点会卡在第一页。
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x } action: { _, x in
+                    let page = Int((x / (PANEL_CARD_W + PANEL_GAP)).rounded())
                     if model.currentPage != page { model.currentPage = page }
                 }
                 .onChange(of: model.carouselTarget) { target in scrollToPage(target, proxy) }
@@ -519,11 +523,6 @@ struct PanelView: View {
     }
 }
 
-/// 卡片行在滚动容器中的横向偏移
-private struct CardsOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
 
 // MARK: - 面板窗口(NSPanel:非激活悬浮、点外部关闭)
 
@@ -535,15 +534,36 @@ let PANEL_PAD: CGFloat = 26
 let PANEL_SELECTOR_H: CGFloat = 50   // 底部刷新间隔选择器区
 let PANEL_DOTS_H: CGFloat = 20       // 分页指示点行(仅 >3 台时显示)
 
-/// 官方 DrawModel:型号名宽于 118 设计单位时等比缩小,下限 9px。
-/// 自己测量而不依赖 SwiftUI 的 minimumScaleFactor——在声明了较低 LSMinimumSystemVersion 时,
-/// 系统会启用旧版 Text 兼容行为,该修饰符表现为截断而非缩放(实测)。
-func fittedNameFontSize(_ name: String) -> CGFloat {
-    let maxWidth: CGFloat = 118
-    let base: CGFloat = 13
-    guard let font = NSFont(name: "Montserrat-Medium", size: base) else { return base }
-    let width = (name as NSString).size(withAttributes: [.font: font]).width
-    return width > maxWidth ? max(9, base * maxWidth / width) : base
+/// 演示模式的模拟卡片。型号取自上游支持的设备列表,仅用于展示界面,不代表在 VoltLite 里验证过
+func demoCards(_ scenario: String) -> [CardItem] {
+    struct D {
+        let brand: String, name: String
+        let percent: Int?
+        let detail: String, time: String
+        var charging = false, sleeping = false, unknown = false
+    }
+    let cards: [D]
+    switch scenario {
+    case "4":
+        cards = [D(brand: "RAPOO", name: "VT9", percent: 100, detail: "RAPOO HID", time: "14:02"),
+                 D(brand: "LOGITECH", name: "MX Keys Mini for Business", percent: 90, detail: "HID++ 2.0", time: "14:02"),
+                 D(brand: "LOGITECH", name: "G304", percent: 15, detail: "HID++ 2.0", time: "14:01"),
+                 D(brand: "MCHOSE", name: "K99 v2", percent: 98, detail: "MCHOSE HID", time: "14:02")]
+    case "states":
+        cards = [D(brand: "LOGITECH", name: "GPW3", percent: 76, detail: "HID++ 2.0", time: "09:15", charging: true),
+                 D(brand: "RAPOO", name: "VT3S", percent: 12, detail: "RAPOO HID", time: "09:15"),
+                 D(brand: "EWEADN", name: "A5 Pro", percent: nil, detail: "EWEADN HID", time: "--:--", unknown: true)]
+    default:
+        cards = [D(brand: "LOGITECH", name: "GPW3", percent: 89, detail: "HID++ 2.0", time: "23:39"),
+                 D(brand: "MCHOSE", name: "K99 v2", percent: 47, detail: "MCHOSE HID", time: "23:39"),
+                 D(brand: "LOGITECH", name: "MX Keys Mini for Business", percent: 95, detail: "HID++ 2.0", time: "00:49", sleeping: true)]
+    }
+    return cards.enumerated().map { i, c in
+        let status = c.unknown ? "未连接" : c.sleeping ? "设备休眠中" : c.charging ? "电池充电中" : "电池放电中"
+        return CardItem(id: "demo\(i)", brand: c.brand, name: c.name,
+                        percent: c.percent, charging: c.charging, sleeping: c.sleeping, unknown: c.unknown,
+                        statusText: status, timeText: c.time, detail: c.detail, appearedAt: Date())
+    }
 }
 
 /// 注册嵌入的 Montserrat(官方 Latin 字体;中文走系统 PingFang 近似旗黑)
@@ -605,7 +625,7 @@ final class PanelController {
             else if state.charging { status = "电池充电中" }
             else { status = "电池放电中" }
             return CardItem(id: state.key, brand: state.brand, name: state.name,
-                            nameFontSize: fittedNameFontSize(state.name), percent: state.percent,
+                            percent: state.percent,
                             charging: state.charging, sleeping: state.sleeping, unknown: state.unknown,
                             statusText: status, timeText: state.lastUpdate.map { formatter.string(from: $0) } ?? "--:--",
                             detail: state.detail, appearedAt: appeared[state.key] ?? now)
@@ -672,6 +692,7 @@ final class PanelController {
     }
 
     private func installMonitors() {
+        guard demoScenario == nil else { return }   // 演示模式:面板保持打开,便于展示(托盘图标仍可开关)
         // 点击面板外任意处关闭(全局=其它应用;本应用面板区域点击不触发全局监听)
         monitors.append(NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             self?.hide()
@@ -692,9 +713,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadEmbeddedFonts()
         monitor.onUpdate = { [weak self] in self?.refresh() }
-        monitor.start()
-        VendorEngine.shared.start()          // 多厂商引擎(全量枚举 + spec 匹配)
-        VendorEngine.shared.onUpdate = { [weak self] in self?.refresh() }
+        if let scenario = demoScenario {
+            panelController.model.items = demoCards(scenario)   // 演示模式:不访问真实设备
+        } else {
+            monitor.start()
+            VendorEngine.shared.start()      // 多厂商引擎(全量枚举 + spec 匹配)
+            VendorEngine.shared.onUpdate = { [weak self] in self?.refresh() }
+        }
 
         let button = statusItem.button
         button?.image = trayLogoImage()          // 官方托盘:闪电 logo(无数字,电量在菜单/面板)
@@ -717,16 +742,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        // 首启自动开面板:延迟到状态项布局就绪,否则 button.bounds=0 会把面板定位到屏幕外
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
-            self.panelController.show(under: self.statusItem.button)
+        // 首启自动开面板:等状态项布局就绪再定位——button 尚未布局时 bounds 为 0,面板会跑到屏幕外
+        func showPanelWhenReady(_ attempts: Int) {
+            if let button = self.statusItem.button, button.bounds.height > 0, button.window != nil {
+                self.panelController.show(under: button)
+            } else if attempts > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { showPanelWhenReady(attempts - 1) }
+            }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showPanelWhenReady(10) }
     }
 
     private var refreshTimer: Timer?
     private func scheduleRefreshTimer() {
         refreshTimer?.invalidate()
+        guard demoScenario == nil else { return }   // 演示模式无设备可查,定时刷新会清掉模拟卡片
         refreshTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(panelController.model.refreshInterval),
                                             repeats: true) { [weak self] _ in
             self?.refresh()
@@ -769,7 +799,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             deviceRows[key] = item
         }
         if states.isEmpty {
-            menu.addItem(NSMenuItem(title: "未检测到雷柏接收器", action: nil, keyEquivalent: ""))
+            if demoScenario == nil {
+                menu.addItem(NSMenuItem(title: "未检测到设备", action: nil, keyEquivalent: ""))
+            }
         }
         menu.addItem(.separator())
         let rescan = NSMenuItem(title: "重新扫描设备", action: #selector(rescanDevices), keyEquivalent: "r")
@@ -840,7 +872,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 let myPid = ProcessInfo.processInfo.processIdentifier
 let existing = NSRunningApplication.runningApplications(withBundleIdentifier: "local.voltlite")
     .filter { $0.processIdentifier != myPid }
-if !existing.isEmpty {
+if !existing.isEmpty, demoScenario == nil {   // 演示实例不受单实例限制,可与正式版并存
     log("已有实例运行,本次启动退出")
     exit(0)
 }
