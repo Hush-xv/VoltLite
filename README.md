@@ -68,4 +68,4 @@ docs/upstream-contributions/  已提交给 Voltide 上游的资料存档
 
 ## 许可证
 
-MIT,见 [LICENSE](LICENSE)。第三方:Voltide(MIT,原文见 `LICENSES/Voltide-LICENSE.txt`)、Montserrat(SIL OFL 1.1,见 `LICENSES/Montserrat-OFL.txt`)。
+MIT,见 [LICENSE](LICENSE)。第三方声明见 [NOTICE.md](NOTICE.md):Voltide(MIT,原文见 `LICENSES/Voltide-LICENSE.txt`)、Montserrat(SIL OFL 1.1,见 `LICENSES/Montserrat-OFL.txt`)。
