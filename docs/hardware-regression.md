@@ -22,6 +22,9 @@ build/VoltLite.app/Contents/MacOS/VoltLite 2> /tmp/voltlite-hid.log
 | 雷柏及罗技 | 分别选择 15 / 30 / 90 秒，退出并重启 | 选择被记住；查询间隔随选择变化，被动帧仍实时更新 | 未测试 |
 | 罗技设备 | 与 Logi Options+ 同时运行并查询电量 | 双方均可使用设备，VoltLite 不改变设备配置 | 未测试 |
 | 安装到 `~/Applications` 的 App | 开关“开机自启”，注销并重新登录 | 开启后自动运行，关闭后不自动运行 | 登记与注销通过（2026-12-05，核对 BTM 记录）；注销后重新登录未测试 |
+| 同 bundle ID 的非安装副本（`/tmp` 下的裸二进制、`build/VoltLite.app`） | 以 `--demo` 运行并打开右键菜单 | 不查询 SMAppService：“开机自启”置灰，登录项记录前后不变 | 通过（2026-12-05，BTM 守护进程无查询） |
+| 无“输入监控”授权的正式构建 | 经 `open` 启动，打开右键菜单 | 出现提示行，雷柏卡片缺失的原因可见；点击可打开设置面板 | 提示行通过（2026-12-05）；点击打开设置未测试 |
+| 构建产物 | `./build.sh` 后查看 `vtool -show-build` 与 Info.plist | `minos 15.0`，`LSMinimumSystemVersion 15.0` | 通过（2026-12-05，只在 macOS 27 上运行过） |
 
 发现失败时记录对应行、实际现象、日志时间与复现次数。迈丛和前行者目前未经真机验证；有设备后再为其补充查询、校验和休眠条目。
 
@@ -48,3 +51,8 @@ build/VoltLite.app/Contents/MacOS/VoltLite 2> /tmp/voltlite-hid.log
 - 雷柏：诊断构建 00:13:17 记录 `首帧解析成功: VT9 … 100%`。正式构建经 `open` 启动时面板没有 VT9 卡（00:15，同一时刻探针 8 秒收到 3 帧）；同一个二进制从终端直接运行则有 VT9 卡（00:16）。tccd 日志同时记录 `Failed to match existing code requirement for subject local.voltlite and service kTCCServiceListenEvent`，即“输入监控”的授权记录与新签名不匹配。00:20 在“输入监控”中移除并重新添加后，正式构建经 `open` 启动的面板出现 VT9 卡（00:34，启动后 tccd 无不匹配记录）。
 - 登录项事故：`sfltool dumpbtm` 显示原本指向 `~/Applications/VoltLite.app` 的“开机自启”登记（enabled）被改写成了 `/private/tmp/voltlite-selftest/VoltLite`。`backgroundtaskmanagementd` 日志在 23:45:58.331 记有 `_bundleURLForAuditToken: updating item … url=file:///Users/hush/Applications/VoltLite.app/ URL to: file:///private/tmp/voltlite-selftest/VoltLite`，时刻与从 `/tmp` 直接运行裸二进制诊断构建的启动一致：启动时 `rebuildMenu()` 查询 `SMAppService.mainApp.status`，系统据进程名把已有登录项改指到该裸二进制，此后正式版的查询均为 `record not found`。00:39 经正式版菜单重新登记（新记录 `2.local.voltlite` → `~/Applications/VoltLite.app`，enabled），00:41 用该裸二进制注销旧记录（现为 disabled），期间正式版的新记录未被改写。结论：非 `.app` 形态运行的构建不得调用 SMAppService；调试时运行 `.app` 形态的产物。
 - 接收器重插后的占位卡片、连续拔插、设备关机后的变暗：未测试（需要物理插拔或关机）。
+- 登录项护栏的隔离实验（独立 bundle ID `local.voltlite.btmtest`，不涉及真实记录）：副本 A 勾选“开机自启”后记录指向 A；同 bundle ID 的副本 B 仅启动并查询状态，记录即改指 B。结论：任何同 bundle ID 的副本只要查询 `SMAppService.mainApp.status` 都会改写已有登记，护栏因此按安装位置判断（仅 `/Applications`、`~/Applications` 下的 App 调用 SMAppService）。实验记录已注销（disabled）。
+- 护栏验证：裸二进制与 `build/VoltLite.app` 以 `--demo` 运行并打开右键菜单，“开机自启(需先把 App 放进 Applications 文件夹)”为 `enabled=false`，期间 BTM 守护进程无任何查询，登录项前后一致。期间发现 `NSMenu` 默认 `autoenablesItems` 会覆盖 `isEnabled = false`，改为不挂 action。
+- 审核修复后的诊断构建真机回归（01:00）：`manager open=0x00000000`，VT9 首帧 100%，连续 9 轮 `成功 2 槽`，手动“重新扫描设备”完整走完，重扫后面板三张卡在线。
+- 部署目标改为 macOS 15.0 后，`--demo=4`、`--demo=states` 与真机面板的渲染和此前一致（字体、型号截断、分页指示点）。
+- 审核修复后的正式构建经 `open` 启动：新签名与 00:20 的授权不匹配，右键菜单出现“未获得输入监控权限”提示行；“开机自启”为勾选状态，登录项记录未变。

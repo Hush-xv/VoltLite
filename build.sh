@@ -13,7 +13,9 @@ APP=build/VoltLite.app
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-FLAGS=(-O -framework AppKit -framework ServiceManagement -framework SwiftUI
+# 部署目标:不指定时编译器默认用当前系统版本,产物只能在最新系统上运行。
+# 下限 15.0 由 SwiftUI 的 onScrollGeometryChange 决定(14.x 编译不过);按本机架构编译
+FLAGS=(-O -target "$(uname -m)-apple-macos15.0" -framework AppKit -framework ServiceManagement -framework SwiftUI
        -framework IOKit -framework CoreFoundation)
 [[ "$MODE" == debug ]] && FLAGS+=(-D DEBUG)
 

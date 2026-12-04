@@ -83,7 +83,7 @@ open build/VoltLite.app --args --demo=states   # 充电中 / 低电量 / 未连�
 - 状态行的中文字体使用系统 PingFang(上游用的汉仪旗黑为商业字体,未嵌入)
 - 面板固定同屏 3 张卡片;设备很多时靠滚动和分页点浏览
 - 型号名过长时截断显示(如 `MX Keys Mini for Busine…`),以保证不压到闪电
-- 构建产物要求 macOS 27 及以上(编译器默认的部署目标),且只在 macOS 27 / Apple Silicon 上测试过;要在旧系统上使用,需自行在对应系统上重新编译,未经验证
+- 部署目标为 macOS 15.0（下限由 SwiftUI 的滚动几何 API 决定），但只在 macOS 27 / Apple Silicon 上测试过；15 到 26 上的行为未经验证
 - 多数厂商未经实机验证(见上表)
 
 ## 目录

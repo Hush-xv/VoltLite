@@ -16,6 +16,9 @@
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <!-- 与 build.sh 的部署目标一致 -->
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
     <!-- 仅菜单栏,不占 Dock -->
     <key>LSUIElement</key>
     <true/>

@@ -68,6 +68,8 @@ struct DeviceState {
 final class BatteryMonitor: NSObject {
     private(set) var states: [String: DeviceState] = [:]   // 仅主线程访问
     var onUpdate: (() -> Void)?
+    /// 没有"输入监控"授权(仅主线程访问)。临时签名每次重新构建,旧的授权记录就不再匹配
+    private(set) var permissionDenied = false
 
     private var managerCallback: IOHIDReportCallback?
     private var loggedKeys: Set<String> = []
@@ -109,6 +111,9 @@ final class BatteryMonitor: NSObject {
                 IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetCurrent(), mode)
                 let openResult = IOHIDManagerOpen(mgr, 0)
                 log("manager open=0x%08x (hid thread)", openResult)
+                // 雷柏接口属于键盘类 collection,没有"输入监控"授权时读不到帧——表现为 VT9 卡悄悄不出现,要把原因亮出来
+                let denied = openResult == kIOReturnNotPermitted
+                DispatchQueue.main.async { self.permissionDenied = denied; self.onUpdate?() }
                 return mgr
             }
 
@@ -612,9 +617,14 @@ final class PanelController {
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
     func update(_ states: [DeviceState]) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
+        let formatter = Self.timeFormatter
         let now = Date()
         // 移除设备的动画锚同步清理(卡片消失后不留残留)
         let liveKeys = Set(states.map { $0.key })
@@ -643,7 +653,9 @@ final class PanelController {
                             statusText: status, timeText: state.lastUpdate.map { formatter.string(from: $0) } ?? "--:--",
                             detail: state.detail, appearedAt: appeared[state.key] ?? now)
         }
-        panel?.setContentSize(panelSize(forCards: model.items.count))
+        if isVisible {   // 隐藏时不必每秒触发布局,显示前由 show() 设定尺寸
+            panel?.setContentSize(panelSize(forCards: model.items.count))
+        }
     }
 
     /// 官方 CarouselMs 9000:>3 台时每 9 秒自动轮播一格(面板可见时)
@@ -726,6 +738,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let menu = NSMenu()
     private var deviceRows: [String: NSMenuItem] = [:]
     private var loginToggle: NSMenuItem?
+    /// 只有安装在 /Applications 或 ~/Applications 里的 App 才碰 SMAppService。实测(macOS 27):同 bundle ID 的
+    /// 任何副本——/tmp 下的裸二进制、开发目录里的 build/VoltLite.app——只要查询 mainApp.status,系统就把已有的
+    /// "开机自启"登记改指到该副本;开发副本一运行就顶掉正式版的登录项
+    private let mayUseLoginItem: Bool = {
+        let path = Bundle.main.bundleURL.path
+        guard path.hasSuffix(".app") else { return false }
+        let lower = path.lowercased()
+        return ["/applications/", (NSHomeDirectory() + "/applications").lowercased() + "/"]
+            .contains { lower.hasPrefix($0) }
+    }()
+    private var permissionHintShown = false   // 菜单里是否已有"输入监控"提示行(变化时才重建菜单)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadEmbeddedFonts()
@@ -828,13 +851,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 menu.addItem(NSMenuItem(title: "未检测到设备", action: nil, keyEquivalent: ""))
             }
         }
+        permissionHintShown = monitor.permissionDenied
+        if permissionHintShown {
+            // App 重新构建后签名变化,旧授权记录不再匹配:需在系统设置里移除旧条目、重新添加本 App,再重启 App。
+            // 点击直接打开"输入监控"面板
+            let hint = NSMenuItem(title: "⚠️ 未获得“输入监控”权限,雷柏设备不可用(点击打开设置)",
+                                  action: #selector(openInputMonitoringSettings), keyEquivalent: "")
+            hint.target = self
+            menu.addItem(hint)
+        }
         menu.addItem(.separator())
         let rescan = NSMenuItem(title: "重新扫描设备", action: #selector(rescanDevices), keyEquivalent: "r")
         rescan.target = self
         menu.addItem(rescan)
-        let login = NSMenuItem(title: "开机自启", action: #selector(toggleLoginItem), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        let login = NSMenuItem(title: mayUseLoginItem ? "开机自启" : "开机自启(需先把 App 放进 Applications 文件夹)",
+                               action: nil, keyEquivalent: "")
+        if mayUseLoginItem {   // 查询 status 也会改写登记,不在安装位置的一律不碰。不挂 action 菜单项会自动置灰
+            login.target = self                 // (NSMenu 默认 autoenablesItems,单独设 isEnabled 会被覆盖)
+            login.action = #selector(toggleLoginItem)
+            login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        }
         menu.addItem(login)
         loginToggle = login
         menu.addItem(NSMenuItem(title: "退出 VoltLite",
@@ -861,6 +897,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loginToggle?.state = svc.status == .enabled ? .on : .off
     }
 
+    /// 系统设置的"隐私与安全 → 输入监控"面板
+    @objc private func openInputMonitoringSettings() {
+        log("打开输入监控设置面板")
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     // MARK: 状态刷新(每帧 + 每秒)
 
     private func refresh() {
@@ -869,9 +913,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 面板数据(休眠/未知的实时判定交给 SwiftUI 视图侧的 opacity;此处转换即可)
         panelController.update(states.map { $0.state })
 
-        // 菜单行:集合变化重建,否则仅更新标题
-        if Set(states.map { $0.key }) != Set(deviceRows.keys) {
+        // 菜单行:集合变化或"输入监控"提示状态变化时重建,否则仅更新标题
+        if Set(states.map { $0.key }) != Set(deviceRows.keys) || permissionHintShown != monitor.permissionDenied {
             rebuildMenu()
+            log("菜单重建:设备 %d 个,输入监控提示 %@,开机自启项 %@", states.count,
+                permissionHintShown ? "显示" : "不显示", mayUseLoginItem ? "可用" : "置灰")
         }
         for (key, state) in states {
             deviceRows[key]?.title = rowTitle(state)
@@ -881,7 +927,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rowTitle(_ state: DeviceState) -> String {
-        if state.unknown { return "\(state.name)  --(休眠,动鼠标唤醒)" }
+        if state.unknown { return "\(state.name)  -- 未连接" }
         let mark = state.sleeping ? "  ❄️ 休眠" : (state.charging ? "⚡" : "")
         let when = state.sleeping ? " · \(state.lastUpdate!.formatted(date: .omitted, time: .shortened))" : ""
         return "\(state.name)  \(state.percent!)%\(mark)\(when)"

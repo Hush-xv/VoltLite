@@ -3,9 +3,9 @@
 // 架构:全量枚举 HID → 按 VendorSpec 匹配 → 打开并注册 input 回调。
 //   被动型(.passive):帧到达即解析(雷柏同款模式)
 //   查询型(.outputQuery / .featureQuery):间隔 timer 发查询帧,响应帧经 input 回调解析
-// 已移植(协议逐行确认):MCHOSE 键盘(0x258A)、前行者 A5 Pro(0x258A:0x0138)。
-// 其余厂商(Vxe/达优/罗技/雷蛇/DualSense 等 20 家)骨架规格已提取,spec 待逐家补全。
-// 无对应硬件,以下设备均为"按官方 Windows 版行为移植、未经真机验证"。
+// 已移植(协议逐行确认):MCHOSE 键盘(0x258A)、前行者 A5 Pro(0x258A:0x0138)、罗技 HID++ 2.0(见 LogitechHIDPP)。
+// 其余厂商(Vxe/达尔优/雷蛇/DualSense 等)骨架规格已提取,spec 待逐家补全。
+// 除雷柏与罗技外均无对应硬件,按官方 Windows 版行为移植、未经真机验证。
 
 import AppKit
 import IOKit
@@ -91,6 +91,9 @@ struct VendorSpec {
     let charging: ChargingParse
     let detail: String
     let pollRetry: Int                // 查询重试次数
+
+    /// 只按报告长度等形状匹配(任意 PID、任意 usage):排在有明确规格的条目之后
+    var isShapeOnly: Bool { productIDs.isEmpty && usagePage == 0 }
 }
 
 // MARK: - 已确认规格
@@ -121,12 +124,13 @@ let vendorSpecs: [VendorSpec] = [
         charging: .usbAssumed(UsbDetect(productID: 0x0136, usagePage: 0xFF02, usage: 2,
                                         featureLen: 520, productNameContains: "A5PRO")),
         detail: "2.4G", pollRetry: 1),
-    // 罗技 LIGHTSPEED / Logi Bolt / Unifying 接收器(官方 LogitechProvider,HID++ 2.0;
-    // 用户接收器 0xC548 = M750M Logi Bolt;0xC53F G304 / 0xC547+0xC54D GPW3 / 0xC09B GPW3 有线)
+    // 罗技 LIGHTSPEED / Logi Bolt / Unifying 接收器(官方 LogitechProvider,HID++ 2.0)。按接口形状匹配:
+    // 含 vendor collection(0xFF00 / 2)且输入输出报告都是 20 字节。型号名不按接收器 PID 推断——
+    // 上游把 0xC548 固定映射成 M750M,但 Bolt 接收器上可以接任何设备(实测是 MX Keys Mini 等),
+    // VoltLite 一律从设备自报的 feature 0x0005 读取
     VendorSpec(brand: "Logitech",
         model: "HID++ 2.0",
-        modelByPID: [0xC548: "M750M", 0xC53F: "G304", 0xC547: "GPW3", 0xC54D: "GPW3",
-                     0xC09B: "GPW3 有线", 0xC539: "G102", 0xC52B: "Unifying"],
+        modelByPID: [:],
         kind: "Mouse",
         vendorID: 0x046D, productIDs: [], productNameContains: "",
         usagePage: 0xFF00, usage: 0x0002, featureLen: 0, inputLen: 20, outputLen: 20,
@@ -134,6 +138,15 @@ let vendorSpecs: [VendorSpec] = [
         queryFrame: nil, checksumIndex: -1, echoFilter: false, percentIndex: 4,
         charging: .byteEquals(index: 5, value: 0x01), detail: "HID++ 2.0", pollRetry: 0),
 ]
+
+/// 匹配顺序:有明确 PID 或 usage 的规格在前,纯形状匹配在后——否则 MCHOSE 的"任意 0x258A + 20/20"
+/// 会抢先认领同 VID 的前行者。组内保持原顺序
+let vendorSpecsInMatchOrder: [VendorSpec] = vendorSpecs.enumerated()
+    .sorted { lhs, rhs in
+        if lhs.element.isShapeOnly != rhs.element.isShapeOnly { return !lhs.element.isShapeOnly }
+        return lhs.offset < rhs.offset
+    }
+    .map(\.element)
 
 /// EWEADN A5 Pro 的 520B feature 查询帧(官方 OemDrv GetPower 逆向:report 9,序列号,byte1 = (12+seq)&255)
 func buildFeatureQuery(sequence: UInt8) -> [UInt8] {
@@ -210,6 +223,12 @@ final class LogitechHIDPP {
         precondition(q.popReceiverError(dev: 2))
         q.push([0x11, 6, 0, 0x1E, 0, 0, 0])
         precondition(q.popPingReply() == 6)
+        // 重发后的重复应答:第一份被取走后,drain 应把第二份清掉,免得被下一项 GetFeature 误认
+        q.push([0x11, 5, 0, 0x0E, 0, 0, 0])
+        q.push([0x11, 5, 0, 0x0E, 0, 0, 0])
+        precondition(q.popMatching(dev: 5, feat: 0, funcByte: 0x0E) != nil)
+        drainReplies(q, dev: 5, funcByte: 0x0E)
+        precondition(q.popMatching(dev: 5, feat: 0, funcByte: 0x0E) == nil)
         // 占位卡片用的槽位名表:只认 "<接收器键>-s<槽位>",前缀相近的其它接收器不能混进来
         let savedNames = nameCache
         nameCache = ["r-s4": "A", "r-s5": "B", "r2-s4": "C"]
@@ -318,11 +337,18 @@ final class LogitechHIDPP {
             req[5] = UInt8(feature & 0xFF)
             guard write(device, &req) else { usleep(120_000); continue }
             if let resp = waitFor(q, dev: dev, feat: 0x00, funcByte: req[3], deadlineMs: deadline) {
+                if attempt > 0 { drainReplies(q, dev: dev, funcByte: req[3]) }
                 return (resp[4], true)
             }
             if attempt < deadlines.count - 1 { usleep(250_000) }
         }
         return (0, false)
+    }
+
+    /// 重发后两份应答都会到,而应答帧不带所查的 feature:再多等一小会儿把重复帧清掉,免得被下一项 GetFeature 误认
+    private func drainReplies(_ q: FrameQueue, dev: UInt8, funcByte: UInt8) {
+        usleep(30_000)
+        while q.popMatching(dev: dev, feat: 0x00, funcByte: funcByte) != nil {}
     }
 
     /// 官方 Call:无重试(getFeature 已证明设备醒着;重试会让接收器停答)
@@ -339,7 +365,8 @@ final class LogitechHIDPP {
     /// 单槽完整轮询。nil = 该槽位无应答(设备休眠)
     /// - 0x1000 BATTERY_LEVEL_STATUS(function 0 = level%)优先;回退 0x1004(function 1 = level%;
     ///   function 0 是恒定电压帧,官方永不请求)
-    /// - 0x0005 DeviceTypeAndName 读真名(MX Keys Mini → "MX Keys Mini for Business"),读一次后缓存
+    /// - 0x0005 DeviceTypeAndName 读真名(MX Keys Mini → "MX Keys Mini for Business")。每轮都读(设备醒着时
+    ///   每步约 15ms);某轮没读到时调用方回退用 nameCache
     func pollSlot(device: IOHIDDevice, q: FrameQueue, dev: UInt8) -> (percent: Int, charging: Bool, deviceName: String?)? {
         let r1000 = getFeature(device: device, q: q, dev: dev, feature: 0x1000, deadlines: [350, 500])
         guard r1000.responded else { return nil }
@@ -455,10 +482,10 @@ final class VendorEngine: NSObject {
     private var generation = 0
     /// 当前绑定代次(重扫即递增)
     func currentGeneration() -> Int { lock.lock(); defer { lock.unlock() }; return generation }
-    /// 键是否仍属于当前绑定集合(槽位键按前缀匹配接收器键)
+    /// 键是否仍属于当前绑定集合(槽位键以 "<接收器键>-" 开头)
     func isBound(_ key: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return boundKeys.contains(key) || boundKeys.contains { key.hasPrefix($0) }
+        return boundKeys.contains { key == $0 || key.hasPrefix($0 + "-") }
     }
 
     private var mgr: IOHIDManager?
@@ -552,7 +579,7 @@ final class VendorEngine: NSObject {
         // 1) 本轮应当绑定的设备:key → (spec, 设备)。一台设备只归第一个匹配的 spec
         var wanted: [String: (spec: VendorSpec, device: IOHIDDevice)] = [:]
         for dev in devices {
-            for spec in vendorSpecs {
+            for spec in vendorSpecsInMatchOrder {
                 guard matches(spec, device: dev) else { continue }
                 wanted[hidStateKey(dev, prefix: "vendor-\(spec.brand)-")] = (spec, dev)
                 break
@@ -859,6 +886,9 @@ final class VendorEngine: NSObject {
         precondition(parsePercent(eweadn, frame: Array(feature.prefix(9))) == 100)
         feature[8] = 101
         precondition(parsePercent(eweadn, frame: Array(feature.prefix(9))) == nil)
+        // 匹配顺序:纯形状匹配的 MCHOSE 必须排在有明确 PID / usage 的规格之后
+        precondition(vendorSpecsInMatchOrder.count == vendorSpecs.count
+                     && vendorSpecsInMatchOrder.last?.brand == "MCHOSE")
         log("协议固定帧自检通过")
     }
     #endif
