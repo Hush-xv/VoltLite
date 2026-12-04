@@ -26,6 +26,7 @@ build/VoltLite.app/Contents/MacOS/VoltLite 2> /tmp/voltlite-hid.log
 | 无“输入监控”授权的正式构建 | 经 `open` 启动，打开右键菜单 | 出现提示行，雷柏卡片缺失的原因可见；点击提示行打开“输入监控”设置面板 | 通过（2026-12-05） |
 | 构建产物 | `./build.sh` 后查看 `vtool -show-build` 与 Info.plist | `minos 15.0`，`LSMinimumSystemVersion 15.0` | 通过（2026-12-05，只在 macOS 27 上运行过） |
 | 构建签名 | 运行 `tools/make-signing-identity.sh` 后连续构建正式 / 诊断 / 正式三次，`codesign -d -r-` 对比 | 三次的指定要求一致（`identifier … and certificate leaf`），签名过程无钥匙串弹窗 | 通过（2026-12-05） |
+| 安装位置的 App 被换成另一种签名的构建 | 等待约 5 分钟后 `sfltool dumpbtm` | 登录项记录可能被系统垃圾回收清除，需重新勾选“开机自启” | 复现并恢复（2026-12-05，01:19:42 `[gc] removing`） |
 
 发现失败时记录对应行、实际现象、日志时间与复现次数。迈丛和前行者目前未经真机验证；有设备后再为其补充查询、校验和休眠条目。
 
@@ -59,3 +60,5 @@ build/VoltLite.app/Contents/MacOS/VoltLite 2> /tmp/voltlite-hid.log
 - 审核修复后的正式构建经 `open` 启动：新签名与 00:20 的授权不匹配，右键菜单出现“未获得输入监控权限”提示行；“开机自启”为勾选状态，登录项记录未变。
 - 稳定签名：临时签名的指定要求是 `cdhash H"…"`，随构建变化，所以每次部署都要重新授权。运行 `tools/make-signing-identity.sh` 在专用钥匙串创建自签身份 `VoltLite Dev` 后，正式 / 诊断 / 正式三次构建的指定要求均为 `identifier "local.voltlite" and certificate leaf = H"f35374d3…"`，`codesign --verify --strict` 通过，签名过程没有钥匙串弹窗，脚本可重复运行。部署后登录项记录不变且仍能被找到；tccd 记录新签名与旧授权不匹配（切换后的首个构建需重新授权一次）。
 - 在正式版右键菜单点击提示行，系统设置打开到“输入监控”面板（窗口标题为“输入监控”）。
+- 01:19:42 `backgroundtaskmanagementd` 的垃圾回收（`[gc] … removing`）删除了两条 VoltLite 登录项记录，包括正式版那条 enabled 记录；时间在 01:14 把安装版换成自签证书签名的构建之后。01:25:35 从安装版菜单重新勾选“开机自启”，记录恢复为 `2.local.voltlite` → `~/Applications/VoltLite.app`（enabled）。结论：部署签名不同的构建后，除了“输入监控”，还要核对登录项。
+- 稳定签名的切换成本：新签名与现有的“输入监控”授权不匹配，必须重新授权一次。为避免当晚再次要求用户授权，安装版回退为 00:20 已授权的那一版（`4655577`）：同机、同路径、同参数重建后构建哈希一致，经 `open` 启动后 tccd 无不匹配记录，VT9 卡恢复（01:23）。审核修复与稳定签名留在仓库里，待下次更新安装版时切换。
