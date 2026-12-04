@@ -11,6 +11,20 @@ import AppKit
 import IOKit
 import IOKit.hid
 
+/// 查询应答 → 应写入的 asleepOverride(官方语义:应答=在线 false;无应答=休眠 true)
+func asleepTarget(current: Bool?, answered: Bool) -> Bool { !answered }
+
+/// 审查 P1 自检:赋值必须等于目标值,两种转换都断言
+func asleepTargetSelfCheck() -> Bool {
+    let cases: [(current: Bool?, answered: Bool, expect: Bool)] = [
+        (nil,          true,  false), (nil,          false, true),
+        (false,        true,  false), (false,        false, true),
+        (true,         true,  false), (true,         false, true),
+    ]
+    return cases.allSatisfy { asleepTarget(current: $0.current, answered: $0.answered) == $0.expect }
+}
+
+
 /// 诊断日志:仅 `build.sh --debug` 构建输出;正式构建为空操作
 #if DEBUG
 func log(_ format: String, _ args: CVarArg...) { NSLog("[VoltLite] %@", String(format: format, arguments: args)) }
@@ -131,11 +145,13 @@ func buildFeatureQuery(sequence: UInt8) -> [UInt8] {
 }
 
 // MARK: - 罗技 HID++ 2.0 会话(纯 IOKit 非独占打开:与 Options+ 等共存;官方 LogitechProvider 时序)
+//
+// 同一个接收器可配对多台设备(Logi Bolt 到 6 个槽位),按槽位区分:状态键 = "<接收器键>-slot<槽位>"。
 
 final class LogitechHIDPP {
     static let shared = LogitechHIDPP()
 
-    private final class FrameQueue {
+    final class FrameQueue {
         var frames: [[UInt8]] = []
         let lock = NSLock()
         func push(_ f: [UInt8]) {
@@ -152,6 +168,15 @@ final class LogitechHIDPP {
             }) else { return nil }
             return frames.remove(at: idx)
         }
+        /// 接收器短报告错误帧 10 <dev> 8F …:该槽位没有在线设备(实测空槽 ~1ms 即回,无需等满唤醒时限)
+        func popReceiverError(dev: UInt8) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard let idx = frames.firstIndex(where: {
+                $0.count >= 5 && $0[0] == 0x10 && $0[1] == dev && $0[2] == 0x8F
+            }) else { return false }
+            frames.remove(at: idx)
+            return true
+        }
         /// ping 应答 11 <dev> 00 1E(任意槽位):用于接收超时后才到的"迟到应答"
         func popPingReply() -> UInt8? {
             lock.lock(); defer { lock.unlock() }
@@ -162,31 +187,21 @@ final class LogitechHIDPP {
             frames.remove(at: idx)
             return dev
         }
-        /// 接收器短报告错误帧 10 <dev> 8F …:该槽位没有在线设备(实测空槽 ~1ms 即回,无需等满唤醒时限)
-        func popReceiverError(dev: UInt8) -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            guard let idx = frames.firstIndex(where: {
-                $0.count >= 5 && $0[0] == 0x10 && $0[1] == dev && $0[2] == 0x8F
-            }) else { return false }
-            frames.remove(at: idx)
-            return true
-        }
         func flush() { lock.lock(); frames.removeAll(); lock.unlock() }
     }
 
     private var queues: [String: FrameQueue] = [:]
     private var devices: [String: IOHIDDevice] = [:]
-    private var indexCache: [String: UInt8] = [:]   // 官方:已知槽位免 ping(接收器被轮询太频会停答)
-    private var nameCache: [String: String] = [:]   // 设备名不变:只读一次(每轮省 3 个请求)
-    private var misses: [String: Int] = [:]        // 已知槽位上连续完全无应答的轮数
+    private var onlineSlots: [String: Set<UInt8>] = [:]     // 接收器键 → 已知在线槽位(减少无谓唤醒 ping)
+    private var nameCache: [String: String] = [:]           // "<接收器键>-slot<槽位>" → 设备名(不变,只读一次)
+    private var misses: [String: Int] = [:]                 // 已知槽位上连续完全无应答的轮数
     private let lock = NSLock()
     private let swId: UInt8 = 0x0E                                // G HUB 用 0x0D,错开
     // 官方 WakeDeadline=1100 是为鼠标调校的。MX Keys Mini 经 Logi Bolt 实测:ping 确能唤醒,
     // 但应答约需 1~1.5s(多数在 1.1s 以上)——用 1100 会形成"每次都唤醒、每次都超时,应答迟到后被
     // flush 丢弃"的循环。2500 是留了余量的取值。
-    private let wakeDeadlineMs = 2500                             // 唤醒应答时限
-    private let lateGraceMs = 1200                                // 扫描超时后,留给迟到应答的宽限
-    private let maxScanIndex: UInt8 = 6                           // Logi Bolt 槽位到 6(实测 MX Keys Mini 在 5)
+    private let wakeDeadlineMs = 2500
+    private let maxScanIndex: UInt8 = 6                           // Logi Bolt 槽位到 6(实测键盘在 5、鼠标在 4)
     private let scanBudgetMs = 9000                               // 扫描总预算(空槽即时回错误帧,实际只等在线设备)
 
     private func queue(for key: String) -> FrameQueue {
@@ -200,7 +215,7 @@ final class LogitechHIDPP {
         queue(for: key).push(frame)
     }
     func bind(device: IOHIDDevice, key: String) { lock.lock(); devices[key] = device; lock.unlock() }
-    /// 某个设备消失(重扫时发现它已不在,或换成了别的设备对象):丢弃其句柄与 miss 计数。
+    /// 某个接收器消失(重扫时发现它已不在,或换成了别的设备对象):丢弃其句柄与 miss 计数。
     /// 槽位 / 设备名 / 帧队列都保留:接收器重插后配对槽位通常不变,可省去全量扫描(失效时由 noteMiss 兜底清除);
     /// 帧队列若清掉,正在进行的那轮轮询会因等不到回复而被误判为休眠(实测),队列每轮开头都会 flush,陈旧帧不会累积。
     func unbind(key: String) {
@@ -209,20 +224,37 @@ final class LogitechHIDPP {
         misses[key] = nil
         lock.unlock()
     }
-    func cachedName(forKey key: String) -> String? {
-        lock.lock(); defer { lock.unlock() }
-        return nameCache[key]
-    }
     func device(forKey key: String) -> IOHIDDevice? {
         lock.lock(); defer { lock.unlock() }
         return devices[key]
     }
-    private func hasCachedSlot(cacheKey: String) -> Bool {
+    private func hasCachedSlots(cacheKey: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return indexCache[cacheKey] != nil
+        return !(onlineSlots[cacheKey]?.isEmpty ?? true)
     }
-    private func rememberSlot(_ dev: UInt8, cacheKey: String) {
-        lock.lock(); indexCache[cacheKey] = dev; lock.unlock()
+    func cachedName(forKey cacheKey: String, slot: UInt8) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return nameCache["\(cacheKey)-s\(slot)"]
+    }
+    private func rememberName(_ name: String, cacheKey: String, slot: UInt8) {
+        lock.lock(); nameCache["\(cacheKey)-s\(slot)"] = name; lock.unlock()
+    }
+    /// 连续多轮在已知槽位上完全无应答:槽位缓存很可能已失效(换了接收器/设备重新配对)→ 清缓存,下一轮全量扫描
+    /// 供 UI 层创建占位卡片:本轮已知在线槽位(无则 nil)
+    func onlineSlots(forKey key: String) -> Set<UInt8>? {
+        lock.lock(); defer { lock.unlock() }
+        let s = onlineSlots[key]
+        return (s?.isEmpty ?? true) ? nil : s
+    }
+    private func noteMiss(_ key: String) {
+        lock.lock(); defer { lock.unlock() }
+        let n = (misses[key] ?? 0) + 1
+        misses[key] = n
+        if n >= 6 {
+            onlineSlots[key] = nil
+            misses[key] = 0
+            log("Logitech 槽位缓存连续 %d 轮无应答,转为全量扫描", n)
+        }
     }
 
     private func newRequest(dev: UInt8, featureIndex: UInt8, function: UInt8) -> [UInt8] {
@@ -237,7 +269,7 @@ final class LogitechHIDPP {
     /// macOS IOHIDDeviceSetReport,与 hidapi set_report 逐字一致:report ID 非 0 时整帧(含首字节 ID)原样传入
     private func write(_ device: IOHIDDevice, _ req: inout [UInt8]) -> Bool {
         let r = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, CFIndex(req[0]), &req, req.count)
-        if r != kIOReturnSuccess { log("SetReport 失败: 0x%08x", r) }
+        if r != kIOReturnSuccess { NSLog("[VoltLite] SetReport 失败: 0x%08x", r) }
         return r == kIOReturnSuccess
     }
 
@@ -250,14 +282,20 @@ final class LogitechHIDPP {
         return nil
     }
 
-    /// 官方 ResolveDeviceIndex:ping 槽位 1..6(已知槽位免 ping);每槽等待受剩余预算约束
-    private func resolveIndex(device: IOHIDDevice, q: FrameQueue, cacheKey: String) -> UInt8 {
+    /// 官方 ResolveDeviceIndex 扩展为多槽:ping 槽位 1..6,收集全部在线槽位。
+    /// 已知在线槽位直接采用(免唤醒 ping);某槽失联则从缓存移除。空槽即时回错误帧,不占预算。
+    /// - Returns: 在线槽位集合;若整轮完全无应答且无法判断(如全部超时)返回 nil
+    private func resolveSlots(device: IOHIDDevice, q: FrameQueue, cacheKey: String) -> Set<UInt8>? {
         lock.lock()
-        let cachedSlot = indexCache[cacheKey]
+        let cached = onlineSlots[cacheKey] ?? []
         lock.unlock()
-        if let c = cachedSlot { return c }
+        var online = Set<UInt8>()
         let budget = Date().addingTimeInterval(Double(scanBudgetMs) / 1000)
+        var sawAnyReply = false
         for i: UInt8 in 1...maxScanIndex {
+            if cached.contains(i) {
+                online.insert(i); continue   // 已知在线槽位:本轮直接采用,poll 里无应答再移除
+            }
             let remainMs = Int(budget.timeIntervalSinceNow * 1000) - 150
             if remainMs <= 0 { break }
             var req = newRequest(dev: i, featureIndex: 0x00, function: 0x01)   // FuncRootPing
@@ -265,30 +303,21 @@ final class LogitechHIDPP {
             let until = Date().addingTimeInterval(Double(min(wakeDeadlineMs, remainMs)) / 1000)
             var answered = false
             while Date() < until {
-                if q.popMatching(dev: i, feat: 0x00, funcByte: req[3]) != nil { answered = true; break }
-                if q.popReceiverError(dev: i) { break }   // 槽位无设备:立即跳过
+                if q.popMatching(dev: i, feat: 0x00, funcByte: req[3]) != nil { answered = true; sawAnyReply = true; break }
+                if q.popReceiverError(dev: i) { sawAnyReply = true; break }   // 槽位无设备:立即跳过
                 usleep(5_000)
             }
-            if answered {
-                rememberSlot(i, cacheKey: cacheKey)
-                return i
-            }
+            if answered { online.insert(i) }
         }
-        // 迟到应答:深睡设备被 ping 唤醒后,应答常在时限刚过时到达(实测)。不接住它,
-        // 这条应答会滞留队列、被下一次 flush 丢弃,下一轮又从头唤醒——永远读不到电量。
-        let graceUntil = Date().addingTimeInterval(Double(lateGraceMs) / 1000)
-        while Date() < graceUntil {
-            if let dev = q.popPingReply() {
-                rememberSlot(dev, cacheKey: cacheKey)
-                return dev
-            }
-            usleep(5_000)
-        }
-        return 0
+        lock.lock()
+        if !cached.isEmpty { onlineSlots[cacheKey] = online.union(cached.filter { online.contains($0) }) }
+        else if sawAnyReply { onlineSlots[cacheKey] = online }
+        lock.unlock()
+        return sawAnyReply || !online.isEmpty ? online : nil
     }
 
     /// 官方 GetFeature:多次尝试;index 0 = 无此 feature(事实而非休眠)。
-    /// deadlines:官方流程(设备刚应答过 ping,醒着)用 [350, 500];已知槽位但状态未知时用 [wakeDeadline]
+    /// deadlines:官方流程(设备刚应答过 ping,醒着)用 [350, 500];槽位缓存命中但状态未知时用 [wakeDeadline]
     private func getFeature(device: IOHIDDevice, q: FrameQueue, dev: UInt8, feature: UInt16,
                             deadlines: [Int]) -> (index: UInt8, responded: Bool) {
         for (attempt, deadline) in deadlines.enumerated() {
@@ -315,104 +344,102 @@ final class LogitechHIDPP {
         return waitFor(q, dev: dev, feat: featureIndex, funcByte: req[3], deadlineMs: 600)
     }
 
-    /// 完整轮询(后台线程执行)。nil = 休眠/无数据
+    /// 单槽完整轮询。nil = 该槽位无应答(设备休眠)
     /// - 0x1000 BATTERY_LEVEL_STATUS(function 0 = level%)优先;回退 0x1004(function 1 = level%;
     ///   function 0 是恒定电压帧,官方永不请求)
     /// - 0x0005 DeviceTypeAndName 读真名(MX Keys Mini → "MX Keys Mini for Business"),读一次后缓存
-    /// 连续多轮在已知槽位上完全无应答:槽位缓存很可能已失效(换了接收器/设备重新配对)→ 清缓存,下一轮全量扫描
-    private func noteMiss(_ key: String) {
-        lock.lock(); defer { lock.unlock() }
-        let n = (misses[key] ?? 0) + 1
-        misses[key] = n
-        if n >= 6 {
-            indexCache[key] = nil
-            nameCache[key] = nil
-            misses[key] = 0
-            log("Logitech 槽位缓存连续 %d 轮无应答,转为全量扫描", n)
-        }
-    }
-
-    func poll(device: IOHIDDevice, key: String) -> (percent: Int, charging: Bool, deviceName: String?)? {
-        let usedCache = hasCachedSlot(cacheKey: key)
-        let r = pollBody(device: device, key: key)
-        if r != nil {
-            lock.lock(); misses[key] = 0; lock.unlock()
-        } else if usedCache {
-            noteMiss(key)
-        }
-        return r
-    }
-
-    private func pollBody(device: IOHIDDevice, key: String) -> (percent: Int, charging: Bool, deviceName: String?)? {
-        let q = queue(for: key)
-        // 上一轮超时后才到的 ping 应答:直接采用其槽位,免得再次唤醒
-        if let dev = q.popPingReply() { rememberSlot(dev, cacheKey: key) }
-        q.flush()
-
-        let dev = resolveIndex(device: device, q: q, cacheKey: key)
-        if dev == 0 { return nil }
-
-        var r1000 = getFeature(device: device, q: q, dev: dev, feature: 0x1000,
-                               deadlines: hasCachedSlot(cacheKey: key) ? [wakeDeadlineMs] : [350, 500])
-        if !r1000.responded {
-            // 已知槽位但查询无应答:可能第一个请求在设备唤醒途中丢失(官方注释)→ 按唤醒时限补 ping 再查
-            var pingReq = newRequest(dev: dev, featureIndex: 0x00, function: 0x01)
-            if write(device, &pingReq),
-               waitFor(q, dev: dev, feat: 0x00, funcByte: pingReq[3], deadlineMs: wakeDeadlineMs) != nil {
-                r1000 = getFeature(device: device, q: q, dev: dev, feature: 0x1000, deadlines: [350, 500])
-            }
-        }
-        if !r1000.responded { return nil }
+    func pollSlot(device: IOHIDDevice, q: FrameQueue, dev: UInt8) -> (percent: Int, charging: Bool, deviceName: String?)? {
+        let r1000 = getFeature(device: device, q: q, dev: dev, feature: 0x1000, deadlines: [350, 500])
+        guard r1000.responded else { return nil }
 
         var feat = r1000.index
         var batFunc: UInt8 = 0x00
         if feat == 0 {
             let r1004 = getFeature(device: device, q: q, dev: dev, feature: 0x1004, deadlines: [350, 500])
-            if !r1004.responded || r1004.index == 0 { return nil }
+            guard r1004.responded, r1004.index != 0 else { return nil }   // 或"该设备不上报电量"
             feat = r1004.index
             batFunc = 0x01
         }
 
         guard let bat = call(device: device, q: q, dev: dev, featureIndex: feat, function: batFunc) else { return nil }
-        if bat[3] == 0xFF { return nil }
+        guard bat[3] != 0xFF else { return nil }   // HID++ 错误码
         let level = Int(bat[4])
-        if level > 100 { return nil }
+        guard level <= 100 else { return nil }     // 官方:不把电压高字节钳成百分比
         // 充电位(官方 LogitechProvider):bit0 对 0x1000(bit0 充电)与 0x1004(enum 1=充电)均正确,
         // 且不会把电池供电的 G304(bit1 置位)误判为充电。OpenLogi 同义:bit7 清零即放电
         // (MX Keys Mini 实测 byte5=0x08 → 放电)。
         let charging = (bat[5] & 0x01) != 0
 
         // 0x0005 设备名(func 0 = 长度;func 1(index)= 名字块,每块至多 16 字节)
-        lock.lock()
-        var deviceName = nameCache[key]
-        lock.unlock()
-        if deviceName == nil {
-            let nameIdx = getFeature(device: device, q: q, dev: dev, feature: 0x0005, deadlines: [350, 500]).index
-            if nameIdx != 0, let cnt = call(device: device, q: q, dev: dev, featureIndex: nameIdx, function: 0),
-               Int(cnt[4]) > 0 {
-                var chars = ""
-                var idx: UInt8 = 0
-                while chars.count < Int(cnt[4]) && idx < 240 {
-                    guard let chunk = call(device: device, q: q, dev: dev, featureIndex: nameIdx, function: 1, payload: [idx]) else { break }
-                    var got = 0
-                    for b in chunk[4..<min(20, chunk.count)] {
-                        guard b != 0 else { break }
-                        chars.append(Character(UnicodeScalar(b)))
-                        got += 1
-                    }
-                    if got == 0 { break }
-                    idx = UInt8(min(240, Int(idx) + got))
+        var deviceName: String?
+        let nameIdx = getFeature(device: device, q: q, dev: dev, feature: 0x0005, deadlines: [350, 500]).index
+        if nameIdx != 0, let cnt = call(device: device, q: q, dev: dev, featureIndex: nameIdx, function: 0),
+           Int(cnt[4]) > 0 {
+            var chars = ""
+            var idx: UInt8 = 0
+            while chars.count < Int(cnt[4]) && idx < 240 {
+                guard let chunk = call(device: device, q: q, dev: dev, featureIndex: nameIdx, function: 1, payload: [idx]) else { break }
+                var got = 0
+                for b in chunk[4..<min(20, chunk.count)] {
+                    guard b != 0 else { break }
+                    chars.append(Character(UnicodeScalar(b)))
+                    got += 1
                 }
-                if !chars.isEmpty {
-                    deviceName = chars
-                    lock.lock(); nameCache[key] = chars; lock.unlock()
-                }
+                if got == 0 { break }
+                idx = UInt8(min(240, Int(idx) + got))
             }
+            if !chars.isEmpty { deviceName = chars }
         }
-
         return (level, charging, deviceName)
     }
 
+    struct MultiSlotResult {
+        var readings: [UInt8: (percent: Int, charging: Bool, deviceName: String?)]
+        var answered: Set<UInt8>      // 本轮成功读到读数的槽位
+        var knownSlots: Set<UInt8>    // 已知在线槽位(含本轮休眠未应答的)
+    }
+
+    /// 多槽轮询:扫描在线槽位,逐槽读取电量与名字
+    func pollAllSlots(device: IOHIDDevice, key: String) -> MultiSlotResult {
+        let q = queue(for: key)
+        let t0 = Date()
+        // 上一轮超时后才到的 ping 应答:直接采用其槽位,免得再次唤醒
+        while let dev = q.popPingReply() {
+            lock.lock(); onlineSlots[key, default: []].insert(dev); lock.unlock()
+        }
+        q.flush()
+
+        guard let slots = resolveSlots(device: device, q: q, cacheKey: key) else {
+            diag("全槽位无应答", t0)
+            return MultiSlotResult(readings: [:], answered: [], knownSlots: [])
+        }
+
+        var readings: [UInt8: (percent: Int, charging: Bool, deviceName: String?)] = [:]
+        var answered = Set<UInt8>()
+        for dev in slots.sorted() {
+            if let r = pollSlot(device: device, q: q, dev: dev) {
+                readings[dev] = r
+                answered.insert(dev)
+                lock.lock()
+                if let n = r.deviceName { nameCache["\(key)-s\(dev)"] = n }
+                onlineSlots[key, default: []].insert(dev)
+                lock.unlock()
+            } else {
+                // 已知在线槽位本轮无应答:设备休眠(官方语义)。保留在缓存里,下一轮重新 ping;
+                // 是否进入休眠显示由调用方对比 answered 与 knownSlots 决定
+                lock.lock(); onlineSlots[key, default: []].insert(dev); lock.unlock()
+            }
+        }
+        lock.lock()
+        let known = onlineSlots[key] ?? []
+        lock.unlock()
+        diag("成功 \(answered.count) 槽 \(answered.sorted().map { "s\($0):\(readings[$0]?.percent ?? -1)%" }.joined(separator: " "))", t0)
+        return MultiSlotResult(readings: readings, answered: answered, knownSlots: known)
+    }
+
+    private func diag(_ what: String, _ t0: Date) {   // TODO: remove
+        NSLog("[VoltLite] poll 结果: %@  用时 %dms", what, Int(Date().timeIntervalSince(t0) * 1000))
+    }
 }
 
 let logitechHIDPP = LogitechHIDPP.shared
@@ -428,6 +455,14 @@ final class VendorEngine: NSObject {
     /// 已绑定设备集合发生变化(主线程回调):用于设备接入后立即连查
     var onDevicesChanged: (() -> Void)?
     private var boundKeys: Set<String> = []
+    private var generation = 0
+    /// 当前绑定代次(重扫即递增)
+    func currentGeneration() -> Int { lock.lock(); defer { lock.unlock() }; return generation }
+    /// 键是否仍属于当前绑定集合(槽位键按前缀匹配接收器键)
+    func isBound(_ key: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return boundKeys.contains(key) || boundKeys.contains { key.hasPrefix($0) }
+    }
 
     private var mgr: IOHIDManager?
     private var openedDevices: [String: IOHIDDevice] = [:]      // key → 已打开设备(查询用)
@@ -524,7 +559,10 @@ final class VendorEngine: NSObject {
                 guard matches(spec, device: dev) else { continue }
                 let pid = IOHIDDeviceGetProperty(dev, "ProductID" as CFString) as? Int ?? 0
                 let serial = IOHIDDeviceGetProperty(dev, "SerialNumber" as CFString) as? String ?? ""
-                wanted["vendor-\(spec.brand)-\(pid)-\(serial)"] = (spec, dev)
+                let location = IOHIDDeviceGetProperty(dev, "LocationID" as CFString) as? Int ?? 0
+                // 序列号缺失时用 LocationID(本次连接唯一)作后缀,避免相同型号无序列号的设备互相覆盖(审查 #2)
+                let key = "vendor-\(spec.brand)-\(pid)-" + (serial.isEmpty ? "loc\(location)" : serial)
+                wanted[key] = (spec, dev)
                 break
             }
         }
@@ -583,16 +621,16 @@ final class VendorEngine: NSObject {
         let changed = live != boundKeys
         boundKeys = live
         lock.unlock()
-        let logiKeys = live.filter { $0.hasPrefix("vendor-Logitech-") }
+
+        // 绑定代次:轮询的延迟写入前必须核对设备仍在绑定集合中,否则拔出瞬间
+        // "删除卡片(重扫派发)"可能晚于"在途轮询的状态写入",已删除的卡片会被重新加入(审查 #4)
+        lock.lock()
+        generation += 1
+        lock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            for key in logiKeys where self.states[key] == nil {
-                self.states[key] = DeviceState(key: key, brand: "LOGITECH",
-                                               name: logitechHIDPP.cachedName(forKey: key) ?? "未知型号", percent: nil,
-                                               charging: false, lastUpdate: nil, detail: "HID++ 2.0")
-            }
             let kept = self.states.filter { live.contains($0.key) }
-            if kept.count != self.states.count || !logiKeys.isEmpty {
+            if kept.count != self.states.count {
                 self.states = kept
                 self.onUpdate?()
             }
@@ -715,7 +753,7 @@ final class VendorEngine: NSObject {
         let charging = parseCharging(spec, frame: data, catalog: catalog)
         let model = spec.modelByPID[pid] ?? spec.model
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, isBound(key) else { return }   // 设备已重扫移除:丢弃在途写入(审查 #4)
             self.states[key] = DeviceState(
                 key: key, brand: spec.brand.uppercased(), name: model, percent: pct,
                 charging: charging, lastUpdate: Date(),
@@ -817,24 +855,31 @@ final class VendorEngine: NSObject {
                     case .passive:
                         if spec.protocolKind == .logitechHIDPP {
                             guard let device = logitechHIDPP.device(forKey: key) else { continue }
-                            let r = logitechHIDPP.poll(device: device, key: key)
-                            let model = r?.deviceName ?? (spec.modelByPID[pid] ?? spec.model)
+                            let slotResults = logitechHIDPP.pollAllSlots(device: device, key: key)
+                            let boundGeneration = currentGeneration()
                             DispatchQueue.main.async { [weak self] in
                                 guard let self else { return }
-                                if let r {
-                                    let wasLive = self.states[key]?.asleepOverride == false
-                                    self.states[key] = DeviceState(
-                                        key: key, brand: "LOGITECH", name: model, percent: r.percent,
+                                guard boundGeneration == currentGeneration() else { return }   // 设备已重扫:丢弃在途写入(审查 #4)
+                                for (slot, r) in slotResults.readings {
+                                    let slotKey = "\(key)-slot\(slot)"
+                                    let model = r.deviceName ?? logitechHIDPP.cachedName(forKey: key, slot: slot)
+                                        ?? "槽位 \(slot)"
+                                    let wasLive = self.states[slotKey]?.asleepOverride == false
+                                    self.states[slotKey] = DeviceState(
+                                        key: slotKey, brand: "LOGITECH", name: model, percent: r.percent,
                                         charging: r.charging, lastUpdate: Date(),
                                         detail: "HID++ 2.0", asleepOverride: false)
                                     if !wasLive {   // 仅在"上线"时记日志,避免每轮刷屏
                                         log("Logitech 上线: %@ %d%% %@", model, r.percent, r.charging ? "充电中" : "放电")
                                     }
-                                } else if var st = self.states[key], st.asleepOverride != true {
-                                    st.asleepOverride = true   // 官方:查询不应答 = 休眠,保留最后读数
-                                    self.states[key] = st
-                                    if st.lastUpdate != nil {
-                                        log("Logitech 无应答 → 休眠(保留最后读数)")
+                                }
+                                // 本轮无应答的已知槽位:休眠(官方语义,保留最后读数)
+                                for slot in slotResults.knownSlots.subtracting(slotResults.answered) {
+                                    let slotKey = "\(key)-slot\(slot)"
+                                    if var st = self.states[slotKey], st.asleepOverride != true {
+                                        st.asleepOverride = true
+                                        self.states[slotKey] = st
+                                        log("Logitech 槽位 %d 无应答 → 休眠(保留最后读数)", slot)
                                     }
                                 }
                                 self.onUpdate?()
@@ -850,10 +895,13 @@ final class VendorEngine: NSObject {
                         for key in queried {
                             guard var st = self.states[key] else { continue }   // 从未上报过:不标休眠
                             let answered = (st.lastUpdate ?? .distantPast) >= pollStarted
-                            if st.asleepOverride == !answered { continue }
-                            st.asleepOverride = answered
+                            // 目标值 = !answered(应答→在线;无应答→休眠)。审查 P1:此前赋值误用 answered,
+                            // 无应答时会写回 false(在线)——跳过与赋值必须使用同一个目标值
+                            let target = asleepTarget(current: st.asleepOverride, answered: answered)
+                            if st.asleepOverride == target { continue }
+                            st.asleepOverride = target
                             self.states[key] = st
-                            if !answered { log("通用设备无应答 → 休眠(保留最后读数): %@", key) }
+                            if target { log("通用设备无应答 → 休眠(保留最后读数): %@", key) }
                         }
                         self.onUpdate?()
                     }

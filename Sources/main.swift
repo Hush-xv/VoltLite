@@ -885,6 +885,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// 审查 P1 自检:asleepTarget 真值表任一转换不成立即中止(仅诊断构建)
+#if DEBUG
+if !asleepTargetSelfCheck() {
+    NSLog("[VoltLite] asleepTarget 自检失败,拒绝启动")
+    exit(1)
+}
+#endif
+
 // 官方单实例 Mutex("Voltide-SingleInstance")等价:避免多开双托盘
 let myPid = ProcessInfo.processInfo.processIdentifier
 let existing = NSRunningApplication.runningApplications(withBundleIdentifier: "local.voltlite")

@@ -40,7 +40,7 @@ Voltide 的 macOS 移植版:菜单栏显示 2.4G 无线外设电量的轻量工�
 | 设备 | 状态 | 说明 |
 | --- | --- | --- |
 | 雷柏 VT9(2.4G 接收器 `24AE:1414`、有线 `24AE:4614`) | ✅ 真机验证 | 接收器约 3 秒被动上报一帧 0x07 / 19 字节,无需查询 |
-| 罗技 Logi Bolt 接收器 `046D:C548` + MX Keys Mini for Business | ✅ 真机验证 | HID++ 2.0;槽位扫描到 6;设备名通过 feature 0x0005 读取 |
+| 罗技 HID++ 2.0(`046D:C548` 等)——MX Keys Mini for Business、MX Anywhere 3S for Business | ✅ 真机验证 | 同一接收器多设备(按槽位区分);槽位扫描到 6;设备名通过 feature 0x0005 读取 |
 | 罗技 LIGHTSPEED / Unifying 接收器、G304 / GPW3 等 | ⚠️ 协议同上,未实机验证 | 上游已验证的型号,协议相同 |
 | 迈丛 MCHOSE 键盘(`258A`,20 字节帧) | ⚠️ 按上游协议移植,未验证 | |
 | 前行者 EWEADN A5 Pro(`258A:0138`) | ⚠️ 按上游协议移植,未验证 | |
