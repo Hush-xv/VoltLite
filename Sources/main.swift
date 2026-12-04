@@ -41,6 +41,11 @@ func friendlyName(pid: Int) -> String {
     }
 }
 
+func parseRapooBatteryFrame(_ bytes: [UInt8]) -> (percent: Int, charging: Bool)? {
+    guard bytes.count >= 19, bytes[0] == 0x07, bytes[8] <= 100 else { return nil }
+    return (Int(bytes[8]), (2...3).contains(Int(bytes[7])))
+}
+
 // MARK: - 数据
 
 struct DeviceState {
@@ -72,9 +77,7 @@ final class BatteryMonitor: NSObject {
     private let removalCallback: IOHIDDeviceCallback = { ctx, _, _, device in
         guard let ctx else { return }
         let me = Unmanaged<BatteryMonitor>.fromOpaque(ctx).takeUnretainedValue()
-        let pid = IOHIDDeviceGetProperty(device, "ProductID" as CFString) as? Int ?? 0
-        let serial = IOHIDDeviceGetProperty(device, "SerialNumber" as CFString) as? String ?? ""
-        let key = "pid\(pid)-\(serial)"
+        let key = hidStateKey(device, prefix: "pid")
         DispatchQueue.main.async {
             me.states.removeValue(forKey: key)
             me.onUpdate?()
@@ -114,21 +117,18 @@ final class BatteryMonitor: NSObject {
             let cb: IOHIDReportCallback = { ctx, result, sender, _, _, report, length in
                 guard let ctx, let sender, result == kIOReturnSuccess, length >= 19 else { return }
                 let bytes = Array(UnsafeBufferPointer(start: report, count: length))
-                guard bytes[0] == 0x07 else { return }        // 电量帧(鼠标等其它帧忽略)
-                let pct = Int(bytes[8])
-                guard pct <= 100 else { return }
-                let charging = (2...3).contains(Int(bytes[7]))
+                guard let battery = parseRapooBatteryFrame(bytes) else { return }
                 let me = Unmanaged<BatteryMonitor>.fromOpaque(ctx).takeUnretainedValue()
                 let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
                 let pid = IOHIDDeviceGetProperty(device, "ProductID" as CFString) as? Int ?? 0
-                let serial = IOHIDDeviceGetProperty(device, "SerialNumber" as CFString) as? String ?? ""
-                let key = "pid\(pid)-\(serial)"
+                let key = hidStateKey(device, prefix: "pid")
                 let name = friendlyName(pid: pid)
+                let receivedAt = Date()
                 DispatchQueue.main.async {
-                    let state = DeviceState(key: key, brand: "RAPOO", name: name, percent: pct, charging: charging, lastUpdate: Date())
+                    let state = DeviceState(key: key, brand: "RAPOO", name: name, percent: battery.percent, charging: battery.charging, lastUpdate: receivedAt)
                     me.states[key] = state
                     if me.loggedKeys.insert(key).inserted {
-                        log("首帧解析成功: %@ (%@) %d%%", name, key, pct)
+                        log("首帧解析成功: %@ (%@) %d%%", name, key, battery.percent)
                     }
                     me.onUpdate?()
                 }
@@ -139,6 +139,8 @@ final class BatteryMonitor: NSObject {
             log("回调已注册,监听线程运行中")
             while true {
                 if takeRestartRequest() {
+                    log("雷柏 HID manager 开始重扫")
+                    IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetCurrent(), mode)
                     IOHIDManagerClose(mgr, 0)
                     mgr = buildManager()
                     IOHIDManagerRegisterInputReportCallback(mgr, cb, ctx)
@@ -178,7 +180,9 @@ final class PanelModel: ObservableObject {
     var onIntervalChanged: ((Int) -> Void)?
 
     init() {
-        refreshInterval = UserDefaults.standard.object(forKey: "refreshInterval") as? Int ?? 90
+        let saved = UserDefaults.standard.integer(forKey: "refreshInterval")
+        refreshInterval = [15, 30, 90].contains(saved) ? saved : 90
+        if saved != 0 && ![15, 30, 90].contains(saved) { log("无效刷新间隔 %d,恢复为 90s", saved) }
     }
 }
 
@@ -439,8 +443,8 @@ struct PanelView: View {
                     let page = Int((x / (PANEL_CARD_W + PANEL_GAP)).rounded())
                     if model.currentPage != page { model.currentPage = page }
                 }
-                .onChange(of: model.carouselTarget) { target in scrollToPage(target, proxy) }
-                .onChange(of: model.tappedPage) { page in
+                .onChange(of: model.carouselTarget) { _, target in scrollToPage(target, proxy) }
+                .onChange(of: model.tappedPage) { _, page in
                     guard let page else { return }
                     model.tappedPage = nil
                     scrollToPage(page, proxy)
@@ -703,9 +707,13 @@ final class PanelController {
     private func installMonitors() {
         guard demoScenario == nil else { return }   // 演示模式:面板保持打开,便于展示(托盘图标仍可开关)
         // 点击面板外任意处关闭(全局=其它应用;本应用面板区域点击不触发全局监听)
-        monitors.append(NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        guard let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in
             self?.hide()
-        })
+        }) else {
+            log("全局点击监听安装失败")
+            return
+        }
+        monitors.append(monitor)
     }
 }
 
@@ -890,6 +898,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 if !asleepTargetSelfCheck() {
     NSLog("[VoltLite] asleepTarget 自检失败,拒绝启动")
     exit(1)
+}
+#endif
+
+#if DEBUG
+if CommandLine.arguments.contains("--self-test") {
+    VendorEngine.shared.runProtocolSelfCheck()
+    exit(0)
 }
 #endif
 
