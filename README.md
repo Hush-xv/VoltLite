@@ -57,7 +57,9 @@ cp -R build/VoltLite.app ~/Applications/
 
 需要 Xcode Command Line Tools(Swift)。把 `VoltLite.app` 放进 `~/Applications` 后直接运行即可;要开机启动,在右键菜单里勾选"开机自启"(登记的是当前路径,移动 App 后需重新勾选一次)。
 
-本地构建使用临时签名。更新 App 后如果雷柏鼠标仍可用、但 VT9 卡片消失，请在“系统设置 → 隐私与安全 → 输入监控”中移除旧的 VoltLite 条目，重新添加当前 `~/Applications/VoltLite.app`，再退出并重开 App。授权可能随签名变化而失效；直接从终端运行时，终端本身也可能需要输入监控权限。
+本地构建默认使用临时签名，每次构建签名都会变，macOS 会把新构建当成另一个 App。更新 App 后如果雷柏鼠标仍可用、但 VT9 卡片消失，请在“系统设置 → 隐私与安全 → 输入监控”中移除旧的 VoltLite 条目，重新添加当前 `~/Applications/VoltLite.app`，再退出并重开 App（右键菜单里的提示行可以直接打开这个面板）。授权可能随签名变化而失效；直接从终端运行时，终端本身也可能需要输入监控权限。
+
+一劳永逸的办法是运行一次 `tools/make-signing-identity.sh`，在本机创建自签签名身份。之后 `build.sh` 会改用它签名，重新构建不再丢失授权；切换后的第一个构建仍需重新授权一次。
 
 排查问题时用诊断构建:`./build.sh --debug`,运行时把 stderr 重定向到文件即可看到每轮轮询的记录。
 诊断构建还可运行 `build/VoltLite.app/Contents/MacOS/VoltLite --self-test` 检查固定协议帧；真机检查步骤见 [回归清单](docs/hardware-regression.md)。
@@ -94,7 +96,7 @@ Sources/Providers.swift  多厂商引擎(规格表)与罗技 HID++ 2.0 会话
 Resources/fonts/         Montserrat(上游使用的拉丁字体)
 build.sh                 构建脚本
 docs/                    演示截图(模拟数据)
-tools/                   开发期用的探测与诊断脚本
+tools/                   开发期用的探测与诊断脚本,以及创建自签签名身份的脚本
 docs/upstream-contributions/  已提交给 Voltide 上游的资料存档
 ```
 

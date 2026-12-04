@@ -23,8 +23,9 @@ build/VoltLite.app/Contents/MacOS/VoltLite 2> /tmp/voltlite-hid.log
 | 罗技设备 | 与 Logi Options+ 同时运行并查询电量 | 双方均可使用设备，VoltLite 不改变设备配置 | 未测试 |
 | 安装到 `~/Applications` 的 App | 开关“开机自启”，注销并重新登录 | 开启后自动运行，关闭后不自动运行 | 登记与注销通过（2026-12-05，核对 BTM 记录）；注销后重新登录未测试 |
 | 同 bundle ID 的非安装副本（`/tmp` 下的裸二进制、`build/VoltLite.app`） | 以 `--demo` 运行并打开右键菜单 | 不查询 SMAppService：“开机自启”置灰，登录项记录前后不变 | 通过（2026-12-05，BTM 守护进程无查询） |
-| 无“输入监控”授权的正式构建 | 经 `open` 启动，打开右键菜单 | 出现提示行，雷柏卡片缺失的原因可见；点击可打开设置面板 | 提示行通过（2026-12-05）；点击打开设置未测试 |
+| 无“输入监控”授权的正式构建 | 经 `open` 启动，打开右键菜单 | 出现提示行，雷柏卡片缺失的原因可见；点击提示行打开“输入监控”设置面板 | 通过（2026-12-05） |
 | 构建产物 | `./build.sh` 后查看 `vtool -show-build` 与 Info.plist | `minos 15.0`，`LSMinimumSystemVersion 15.0` | 通过（2026-12-05，只在 macOS 27 上运行过） |
+| 构建签名 | 运行 `tools/make-signing-identity.sh` 后连续构建正式 / 诊断 / 正式三次，`codesign -d -r-` 对比 | 三次的指定要求一致（`identifier … and certificate leaf`），签名过程无钥匙串弹窗 | 通过（2026-12-05） |
 
 发现失败时记录对应行、实际现象、日志时间与复现次数。迈丛和前行者目前未经真机验证；有设备后再为其补充查询、校验和休眠条目。
 
@@ -56,3 +57,5 @@ build/VoltLite.app/Contents/MacOS/VoltLite 2> /tmp/voltlite-hid.log
 - 审核修复后的诊断构建真机回归（01:00）：`manager open=0x00000000`，VT9 首帧 100%，连续 9 轮 `成功 2 槽`，手动“重新扫描设备”完整走完，重扫后面板三张卡在线。
 - 部署目标改为 macOS 15.0 后，`--demo=4`、`--demo=states` 与真机面板的渲染和此前一致（字体、型号截断、分页指示点）。
 - 审核修复后的正式构建经 `open` 启动：新签名与 00:20 的授权不匹配，右键菜单出现“未获得输入监控权限”提示行；“开机自启”为勾选状态，登录项记录未变。
+- 稳定签名：临时签名的指定要求是 `cdhash H"…"`，随构建变化，所以每次部署都要重新授权。运行 `tools/make-signing-identity.sh` 在专用钥匙串创建自签身份 `VoltLite Dev` 后，正式 / 诊断 / 正式三次构建的指定要求均为 `identifier "local.voltlite" and certificate leaf = H"f35374d3…"`，`codesign --verify --strict` 通过，签名过程没有钥匙串弹窗，脚本可重复运行。部署后登录项记录不变且仍能被找到；tccd 记录新签名与旧授权不匹配（切换后的首个构建需重新授权一次）。
+- 在正式版右键菜单点击提示行，系统设置打开到“输入监控”面板（窗口标题为“输入监控”）。

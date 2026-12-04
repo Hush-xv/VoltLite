@@ -25,7 +25,17 @@ swiftc "${FLAGS[@]}" Sources/main.swift Sources/Providers.swift -o "$APP/Content
 cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/fonts/*.ttf "$APP/Contents/Resources/"
 
-# 本机 ad-hoc 签名(不涉及开发者证书)
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+# 签名:本机建过自签身份(tools/make-signing-identity.sh)就用它——签名稳定,重新构建后"输入监控"等系统授权
+# 仍然有效;否则退回临时签名(ad-hoc 每次构建签名都变,授权要重新授予)
+SIGN_KC="$HOME/Library/Keychains/VoltLite-signing.keychain-db"
+SIGN_PASS_FILE="$HOME/Library/Keychains/VoltLite-signing.password"
+if [[ -f "$SIGN_KC" && -f "$SIGN_PASS_FILE" ]]; then
+    security unlock-keychain -p "$(cat "$SIGN_PASS_FILE")" "$SIGN_KC"
+    codesign --force --keychain "$SIGN_KC" --sign "VoltLite Dev" "$APP"
+    codesign -d -r- "$APP" 2>&1 | grep designated || true
+else
+    codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+    echo "提示:未创建自签身份,本次为临时签名,重新构建后系统授权会失效;运行 tools/make-signing-identity.sh 可一次性解决"
+fi
 
 echo "已生成 $APP($MODE)"
